@@ -1,0 +1,13 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Anylist",
+        "description": "Connect this Home Assistant installation to an Anylist account."
+      }
+    },
+    "abort": {
+      "already_configured": "Anylist Shopping is already configured."
+    }
+  }
+}
