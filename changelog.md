@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+
+- Connect an AnyList account and inspect an existing shopping list and available
+  category data through a read-only Home Assistant to-do entity.
+- This integration has not yet been tested against a live AnyList account or
+  Home Assistant installation.
+
 ## 0.1.0
 
 ### Added

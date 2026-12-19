@@ -1,7 +1,0 @@
-add_item:
-  name: Add shopping item
-  description: Add or reopen an item in an Anylist shopping list.
-
-update_item:
-  name: Update shopping item
-  description: Update item details in an Anylist shopping list.

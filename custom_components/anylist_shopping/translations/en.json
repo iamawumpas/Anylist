@@ -2,12 +2,38 @@
   "config": {
     "step": {
       "user": {
-        "title": "Connect Anylist",
-        "description": "Connect this Home Assistant installation to an Anylist account."
+        "title": "Connect AnyList",
+        "description": "Sign in to select an existing shopping list. This integration is read-only.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "select_list": {
+        "title": "Select a shopping list",
+        "data": {
+          "list_id": "Shopping list"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect AnyList",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
       }
     },
+    "error": {
+      "invalid_auth": "Unable to authenticate with AnyList.",
+      "cannot_connect": "Unable to connect to AnyList. Try again later.",
+      "wrong_account": "Use the AnyList account originally configured."
+    },
     "abort": {
-      "already_configured": "Anylist Shopping is already configured."
+      "admin_required": "Only a Home Assistant administrator can configure this integration.",
+      "no_lists": "No shopping lists were found. Create one in AnyList and try again.",
+      "invalid_list": "The selected shopping list is no longer available.",
+      "already_configured": "This shopping list is already configured.",
+      "reauth_successful": "AnyList was reconnected."
     }
   }
 }
