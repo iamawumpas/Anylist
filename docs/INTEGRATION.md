@@ -4,11 +4,11 @@ The custom integration scaffold is in `custom_components/anylist_shopping/`.
 
 ## Manual setup
 
-Version 0.1.1 has not yet been tested against a live AnyList account or Home
-Assistant installation. To test it manually:
+Version 0.1.2 has not yet been verified end to end against a live AnyList
+account. To test it manually:
 
 1. Back up Home Assistant before changing your production installation.
-2. Download the 0.1.1 source archive from the GitHub release. Copy
+2. Download the 0.1.2 source archive from the GitHub release. Copy
    `custom_components/anylist_shopping/` from the archive into Home Assistant's
    `config/custom_components/anylist_shopping/`.
 3. Restart Home Assistant and add **Anylist Shopping** under **Settings >

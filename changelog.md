@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+### Fixed
+
+- Fix the setup flow incorrectly rejecting Home Assistant administrators.
+
 ## 0.1.1
 
 ### Added

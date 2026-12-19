@@ -29,7 +29,6 @@
       "wrong_account": "Use the AnyList account originally configured."
     },
     "abort": {
-      "admin_required": "Only a Home Assistant administrator can configure this integration.",
       "no_lists": "No shopping lists were found. Create one in AnyList and try again.",
       "invalid_list": "The selected shopping list is no longer available.",
       "already_configured": "This shopping list is already configured.",

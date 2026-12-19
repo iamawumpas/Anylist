@@ -16,13 +16,13 @@ meal-plan features are deferred.
 
 ## Installation
 
-Version `0.1.1` of the integration can be installed manually. See
+Version `0.1.2` of the integration can be installed manually. See
 [integration setup](docs/INTEGRATION.md). HACS and Home Assistant Marketplace
 installation are not yet supported.
 
 ## Development status
 
 The integration is intended to expose one selected shopping list as a read-only
-Home Assistant to-do entity. It has not yet been tested against a live AnyList
-account or Home Assistant installation. The card and shopping list editing are
-not yet implemented.
+Home Assistant to-do entity. End-to-end setup and synchronization have not yet
+been verified against a live AnyList account. The card and shopping list editing
+are not yet implemented.

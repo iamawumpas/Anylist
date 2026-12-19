@@ -71,11 +71,7 @@ class AnylistShoppingConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await client.close()
 
     async def async_step_user(self, user_input=None):
-        """Validate administrator credentials without retaining the password."""
-        user_id = self.context.get("user_id")
-        user = await self.hass.auth.async_get_user(user_id) if user_id else None
-        if user is None or not user.is_admin:
-            return self.async_abort(reason="admin_required")
+        """Validate AnyList credentials without retaining the password."""
         errors = {}
         if user_input is not None:
             try:

@@ -179,18 +179,30 @@ async def test_authentication_loads_lists_and_does_not_store_password(flow_modul
 
 
 @pytest.mark.asyncio
-async def test_non_admin_cannot_start_login(flow_module):
+async def test_user_flow_without_user_id_shows_login_form(flow_module):
     flow = flow_module.AnylistShoppingConfigFlow()
-    flow.context = {"user_id": "user-1"}
-    flow.hass = SimpleNamespace(
-        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=False)))
-    )
+    flow.context = {"source": "user"}
     flow._authenticate = AsyncMock()
 
-    result = await flow.async_step_user({"email": "x", "password": "y"})
+    result = await flow.async_step_user()
 
-    assert result == {"type": "abort", "reason": "admin_required"}
+    assert result["type"] == "form"
+    assert result["step_id"] == "user"
     flow._authenticate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_user_flow_without_user_id_reaches_list_selection(flow_module):
+    flow = flow_module.AnylistShoppingConfigFlow()
+    flow.context = {"source": "user"}
+    flow._lists = {"list-1": "Groceries"}
+    flow._authenticate = AsyncMock()
+
+    result = await flow.async_step_user({"email": "user@example.test", "password": "test-only"})
+
+    assert result["type"] == "form"
+    assert result["step_id"] == "select_list"
+    flow._authenticate.assert_awaited_once()
 
 
 @pytest.mark.asyncio
