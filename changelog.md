@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+### Added
+
+- Add a temporary, administrator-only category-order action for a list named
+  Test, to verify changes made in Home Assistant appear in AnyList.
+- This action has not yet been verified against a live AnyList account and
+  does not support offline writes.
+
 ## 0.1.2
 
 ### Fixed

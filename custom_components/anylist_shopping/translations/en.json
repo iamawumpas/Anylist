@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Connect AnyList",
-        "description": "Sign in to select an existing shopping list. This integration is read-only.",
+        "description": "Sign in to select an existing shopping list. List items are read-only.",
         "data": {
           "email": "Email",
           "password": "Password"

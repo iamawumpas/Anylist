@@ -1,4 +1,4 @@
-"""Read-only AnyList shopping integration."""
+"""AnyList shopping integration."""
 
 from datetime import timedelta
 import logging
@@ -20,9 +20,16 @@ from .const import (
     CONF_USER_LOCALE,
     DOMAIN,
 )
+from .services import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.TODO]
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register the temporary category-order proof-of-concept action."""
+    async_register_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

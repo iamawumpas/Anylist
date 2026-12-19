@@ -1,0 +1,35 @@
+move_test_category:
+  name: Move test category
+  description: Temporarily test category ordering on a list named Test.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+    group_id:
+      name: Category group ID
+      required: true
+      selector:
+        text:
+    category_id:
+      name: Category ID to move
+      required: true
+      selector:
+        text:
+    position:
+      name: New position (first is 1)
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 999
+          mode: box
+    expected_order:
+      name: Current ordered category IDs
+      description: All category IDs in their current order, used to reject stale changes.
+      required: true
+      selector:
+        object:
