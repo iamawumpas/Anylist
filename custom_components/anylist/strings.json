@@ -1,0 +1,10 @@
+{
+  "config": {
+    "step": {
+      "user": {"title": "Connect AnyList", "description": "Sign in with your AnyList account.", "data": {"email": "Email", "password": "Password"}},
+      "reauth_confirm": {"title": "Reconnect AnyList", "description": "Sign in to the same AnyList account.", "data": {"email": "Email", "password": "Password"}}
+    },
+    "error": {"invalid_auth": "Invalid email or password.", "cannot_connect": "Could not connect to AnyList."},
+    "abort": {"already_configured": "This account is already configured.", "wrong_account": "Sign in to the original AnyList account."}
+  }
+}
