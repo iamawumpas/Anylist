@@ -20,7 +20,7 @@ An unofficial Home Assistant custom integration and Lovelace card for AnyList sh
 
 ## Use and access
 
-Choose a list; administrators can create, rename and delete lists; add, edit, check and delete items; and create, rename and reorder categories in the list's currently selected category group. Quantity is free text. Use the drag handle with a mouse, or the labeled up/down buttons with touch or keyboard. Refresh reloads from AnyList; the card also polls every 30 seconds when not focused. List deletion is destructive; the card asks for confirmation.
+Choose a list; administrators can create, rename and delete lists; add, edit, check and delete items; and create, rename and reorder categories in the list's currently selected category group. Quantity is free text. When editing an item, leave the category number blank to keep its current category. Use the drag handle with a mouse, or the labeled up/down buttons with touch or keyboard. Refresh reloads from AnyList; the card also polls every 30 seconds when not focused. Controls are temporarily disabled while requests run. List deletion is destructive; the card asks for confirmation.
 
 All authenticated HA users who can access the websocket API can read configured accounts' lists, even without the card. Only HA administrators can mutate them; dashboard visibility is not an authorization boundary. Never put AnyList credentials in dashboard YAML.
 
@@ -33,4 +33,4 @@ All authenticated HA users who can access the websocket API can read configured 
 
 ## Development
 
-Run `python -m unittest discover -s tests -v`, `python -m compileall -q custom_components`, and `node --check www/anylist-card.js`. The offline tests use SDK/HA stand-ins; they do not prove live service compatibility.
+Run `python -m unittest discover -s tests -v`, `node --test tests/test_card.cjs`, `python -m compileall -q custom_components`, and `node --check www/anylist-card.js`. The offline tests use SDK/HA and DOM stand-ins; they do not prove live service compatibility.

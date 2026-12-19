@@ -7,6 +7,8 @@ class AnyListCard extends HTMLElement {
     this.selected = '';
     this.error = '';
     this.busy = false;
+    this.requests = 0;
+    this.pending = Promise.resolve();
   }
   setConfig(config) {
     if (!config.entry_id) throw new Error('AnyList card requires entry_id');
@@ -28,18 +30,33 @@ class AnyListCard extends HTMLElement {
     }, 30000);
   }
   async call(action, fields = {}) {
-    if (this.busy) return;
+    if (action === 'read' && this.busy) return;
+    if (!this.busy) this.error = '';
     this.busy = true;
-    try {
-      this.data = await this._hass.callWS({type: 'anylist/dashboard', entry_id: this.config.entry_id, action, ...fields});
-      if (!this.data.lists.some(l => l.id === this.selected)) this.selected = this.data.lists[0]?.id || '';
-      this.error = '';
-    } catch (e) {
-      this.error = e.message || 'Request failed';
-    } finally {
-      this.busy = false;
-      this.render();
-    }
+    this.requests++;
+    this.showBusy();
+    const request = this.pending.then(async () => {
+      try {
+        this.data = await this._hass.callWS({type: 'anylist/dashboard', entry_id: this.config.entry_id, action, ...fields});
+        if (!this.data.lists.some(l => l.id === this.selected)) this.selected = this.data.lists[0]?.id || '';
+      } catch (e) {
+        this.error = e.message || 'Request failed';
+      } finally {
+        this.requests--;
+        if (!this.requests) {
+          this.busy = false;
+          this.render();
+        }
+      }
+    });
+    this.pending = request;
+    return request;
+  }
+  showBusy() {
+    const status = this.shadowRoot.querySelector('.status');
+    if (status) status.textContent = 'Updating AnyList…';
+    this.shadowRoot.querySelectorAll('button, input, select').forEach(control => { control.disabled = true; });
+    this.shadowRoot.querySelectorAll('.drag').forEach(handle => { handle.draggable = false; });
   }
   escape(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c])); }
   button(label, fn, title = label) {
@@ -64,7 +81,7 @@ class AnyListCard extends HTMLElement {
       .row .name { flex:1; min-width:80px; overflow-wrap:anywhere; } .checked { text-decoration:line-through; opacity:.7; }
       .error { color:var(--error-color, #b00020); } .drag { cursor:grab; touch-action:auto; }
       label { display:inline-flex; align-items:center; gap:4px; } input[type=checkbox] { width:24px; height:24px; }
-    </style><ha-card><div class="toolbar"></div><div class="error" role="alert"></div><div class="body"></div></ha-card>`;
+    </style><ha-card><div class="toolbar"></div><div class="status" role="status" aria-live="polite"></div><div class="error" role="alert"></div><div class="body"></div></ha-card>`;
     root.querySelector('.error').textContent = this.error;
     const toolbar = root.querySelector('.toolbar');
     const select = document.createElement('select');
@@ -111,12 +128,15 @@ class AnyListCard extends HTMLElement {
           const name = await this.promptName('Item name', item.name); if (name === null || !name.trim()) return;
           const quantity = window.prompt('Quantity (leave empty to clear)', item.quantity); if (quantity === null) return;
           const options = list.categories.map((c, i) => `${i + 1}: ${c.name}`).join('\n');
-          const current = list.categories.findIndex(c => c.id === item.category_id);
-          const answer = window.prompt(`Category number:\n${options}`, current >= 0 ? String(current + 1) : '');
+          const answer = window.prompt(`Category number (leave blank to keep current):\n${options}`, '');
           if (answer === null) return;
-          const index = Number(answer) - 1;
-          if (!Number.isInteger(index) || index < 0 || index >= list.categories.length) { this.error = 'Choose a valid category number.'; this.render(); return; }
-          this.call('item_update', {list_id, item_id:item.id, name, quantity, category_id:list.categories[index].id});
+          const fields = {list_id, item_id:item.id, name, quantity};
+          if (answer.trim()) {
+            const index = Number(answer.trim()) - 1;
+            if (!/^[1-9]\d*$/.test(answer.trim()) || index >= list.categories.length) { this.error = 'Choose a valid category number or leave it blank.'; this.render(); return; }
+            fields.category_id = list.categories[index].id;
+          }
+          this.call('item_update', fields);
         }, `Edit ${item.name}`));
         row.append(this.button('Delete', () => { if (window.confirm(`Delete "${item.name}"?`)) this.call('item_delete', {list_id, item_id:item.id}); }, `Delete ${item.name}`));
       }
@@ -131,7 +151,7 @@ class AnyListCard extends HTMLElement {
         drag.title = 'Drag to reorder category; alternatively use the move buttons'; drag.setAttribute('aria-hidden', 'true');
         drag.addEventListener('dragstart', e => { e.dataTransfer.setData('text/plain', String(index)); e.dataTransfer.effectAllowed = 'move'; });
         head.addEventListener('dragover', e => e.preventDefault());
-        head.addEventListener('drop', e => { e.preventDefault(); const source = e.dataTransfer.getData('text/plain'); if (/^\d+$/.test(source)) reorder(Number(source), index); });
+        head.addEventListener('drop', e => { e.preventDefault(); if (this.busy) return; const source = e.dataTransfer.getData('text/plain'); if (/^\d+$/.test(source)) reorder(Number(source), index); });
         head.append(drag, this.button('↑', () => reorder(index, index - 1), `Move ${category.name} up`), this.button('↓', () => reorder(index, index + 1), `Move ${category.name} down`), this.button('Rename', async () => { const name = await this.promptName('Category name', category.name); if (name?.trim()) this.call('category_rename', {list_id, category_id:category.id, name}); }, `Rename ${category.name}`));
       }
       section.append(head); renderItems(section, list.items.filter(i => i.category_id === category.id)); body.append(section);

@@ -70,6 +70,18 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         category = self.service.save_list_category.await_args.args[0]
         self.assertEqual((category.name, category.listId, category.categoryGroupId, category.sortIndex), ("Pantry", "list", "group", 2))
 
+    async def test_item_update_without_category_preserves_assignment(self):
+        self.service.item = lambda lid, item_id: Message(identifier=item_id)
+        self.service.rename_item = AsyncMock()
+        self.service.set_quantity = AsyncMock()
+        self.service.assign_category = AsyncMock()
+        await self.manager.mutate("item_update", {
+            "list_id": "list", "item_id": "item", "name": "Milk", "quantity": "3",
+        })
+        self.service.rename_item.assert_awaited_once_with("list", "item", "Milk")
+        self.assertEqual(self.service.set_quantity.await_args.args[2].rawQuantity, "3")
+        self.service.assign_category.assert_not_awaited()
+
     async def test_failed_optimistic_write_discards_and_reloads(self):
         self.manager.mutate = AsyncMock(side_effect=RuntimeError("failure"))
         self.manager._discard = AsyncMock()
