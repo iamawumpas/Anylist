@@ -177,9 +177,10 @@ other item fields that changed when the test blocks a write.
 
 ### Same-category conflict test
 
-The same-field variant, introduced in 0.1.8 and not yet tested live, uses the
-same two actions but deliberately sets **different categories** on the
-disposable item from the two clients.
+The same-field variant, introduced in 0.1.8, uses the same two actions but
+deliberately sets **different categories** on the disposable item from the two
+clients. A live attempt with 0.1.8 was blocked before writing because the app
+also changed `categoryMatchId`.
 Choose three distinct categories in the same group: the current category, the
 Home Assistant destination, and the intervening AnyList category.
 
@@ -205,9 +206,12 @@ Home Assistant destination, and the intervening AnyList category.
    Home Assistant to see which category is shown after readback.
 
 The action requires the intervening category to be different from both the
-original and prepared categories. It rejects missing or moved categories and
-unexpected item-field changes before writing. App-side category changes may
-alter additional fields; if the guard blocks the test, report the field names
-instead of retrying automatically. An acknowledgement alone does not establish
-which category won. The test has the same ten-minute expiry, single submission,
-and uncertain-write precautions as the note test.
+original and prepared categories. From 0.1.9, the same-category
+test allows `categoryMatchId` to differ, but still rejects missing or moved
+categories and other unexpected item-field changes before writing. The captured
+whole-item write may overwrite the newer category-matching metadata as well as
+the assignment; its effects, including on other category groups, are unknown.
+App-side changes may alter additional fields; if the guard blocks the test,
+report the field names instead of retrying automatically. An acknowledgement
+alone does not establish which category won. The test has the same ten-minute
+expiry, single submission, and uncertain-write precautions as the note test.

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.9
+
+### Changed
+
+- The disposable same-category conflict test now allows a change to the
+  category-matching field while continuing to reject other unexpected item
+  changes. After release 0.1.8, a live attempt was blocked without a write
+  because this field changed when the category was edited in AnyList.
+- The updated test has not yet been verified live. It submits a captured whole
+  item and may overwrite the newer category assignment and category-matching
+  metadata; effects on other category groups are unknown.
+
 ## 0.1.8
 
 ### Added

@@ -257,6 +257,8 @@ def async_register_services(hass: HomeAssistant) -> None:
                         "in AnyList first; no write was sent"
                     )
                 current_assignments[0].categoryId = original_assignments[0].categoryId
+                for item in (current, original):
+                    item.ClearField("categoryMatchId")
             for item in (current, original):
                 item.ClearField("serverModTime")
             if current != original:

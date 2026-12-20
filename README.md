@@ -16,7 +16,7 @@ meal-plan features are deferred.
 
 ## Installation
 
-Version `0.1.8` of the integration can be installed manually. See
+Version `0.1.9` of the integration can be installed manually. See
 [integration setup](docs/INTEGRATION.md). HACS and Home Assistant Marketplace
 installation are not yet supported.
 

@@ -512,6 +512,7 @@ async def test_same_category_conflict_sends_captured_assignment_once(
 ):
     test = conflict_test
     test.conflict_call.data["intervening_category_id"] = "c"
+    test.server_state.get_item("list-1", "item-1").categoryMatchId = "original-match"
     assert action_module.PREPARE_TEST_CONFLICT_SCHEMA(test.conflict_call.data)[
         "intervening_category_id"
     ] == "c"
@@ -520,12 +521,14 @@ async def test_same_category_conflict_sends_captured_assignment_once(
 
     item = test.server_state.get_item("list-1", "item-1")
     item.categoryAssignments[0].categoryId = "c"
+    item.categoryMatchId = "intervening-match"
     item.serverModTime = 20
     await test.submit_handler(test.submit_call)
 
     endpoint, sent_item = test.sent[0]
     assert endpoint == "/data/shopping-lists/update"
     assert sent_item.categoryAssignments[0].categoryId == "b"
+    assert sent_item.categoryMatchId == "original-match"
     assert sent_item.details == "before"
     assert test.coordinator.data.get_item("list-1", "item-1").categoryAssignments[0].categoryId == "b"
     with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
@@ -575,12 +578,26 @@ async def test_same_category_conflict_rejects_unexpected_changes(
     item = test.server_state.get_item("list-1", "item-1")
     if reason != "unchanged":
         item.categoryAssignments[0].categoryId = "b" if reason == "wrong_category" else "c"
+        item.categoryMatchId = "intervening-match"
     if reason == "note":
         item.details = "after"
     elif reason == "other_assignment":
         item.categoryAssignments[1].categoryId = "changed"
 
     with pytest.raises(action_module.HomeAssistantError, match="no write was sent"):
+        await test.submit_handler(test.submit_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_note_conflict_still_rejects_changed_category_match_id(conflict_test, action_module):
+    test = conflict_test
+    await test.prepare_handler(test.conflict_call)
+    item = test.server_state.get_item("list-1", "item-1")
+    item.details = "after"
+    item.categoryMatchId = "changed"
+
+    with pytest.raises(action_module.HomeAssistantError, match="categoryMatchId"):
         await test.submit_handler(test.submit_call)
     test.transport.post_proto.assert_not_awaited()
 
