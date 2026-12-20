@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.10
+
+### Added
+
+- Add an administrator-only disposable-item experiment that submits a captured
+  note change after a competing note edit in AnyList, to investigate how the
+  original note value is handled.
+- The experiment can overwrite the newer note and has not yet been verified
+  live. It does not provide an offline queue or automatic retry; an individual
+  outcome cannot prove atomic conflict protection.
+
+### Changed
+
+- After release 0.1.9, one same-category conflict test replaced a newer AnyList
+  category assignment with the captured Home Assistant assignment in both
+  readbacks. This observation does not establish general conflict behavior.
+
 ## 0.1.9
 
 ### Changed

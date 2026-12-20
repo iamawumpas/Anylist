@@ -22,6 +22,7 @@ SERVICE_MOVE_TEST_CATEGORY = "move_test_category"
 SERVICE_CREATE_TEST_CATEGORY = "create_test_category"
 SERVICE_ASSIGN_TEST_ITEM_CATEGORY = "assign_test_item_category"
 SERVICE_PREPARE_TEST_CONFLICT = "prepare_test_conflict"
+SERVICE_PREPARE_TEST_NOTE_CONFLICT = "prepare_test_note_conflict"
 SERVICE_SUBMIT_TEST_CONFLICT = "submit_test_conflict"
 SERVICE_SCHEMA = vol.Schema(
     {
@@ -51,6 +52,9 @@ ASSIGN_ITEM_CATEGORY_SCHEMA = vol.Schema(
 PREPARE_TEST_CONFLICT_SCHEMA = ASSIGN_ITEM_CATEGORY_SCHEMA.extend(
     {vol.Optional("intervening_category_id"): cv.string}
 )
+PREPARE_TEST_NOTE_CONFLICT_SCHEMA = vol.Schema(
+    {vol.Required("entity_id"): cv.entity_id, vol.Required("item_id"): cv.string}
+)
 SUBMIT_TEST_CONFLICT_SCHEMA = vol.Schema({vol.Required("entity_id"): cv.entity_id})
 
 
@@ -61,6 +65,15 @@ class _PreparedConflictTest:
     item_id: str
     category_id: str
     intervening_category_id: str | None
+    original: ListItem
+    service: ShoppingListsService
+    expires_at: float
+
+
+@dataclass
+class _PreparedNoteConflictTest:
+    list_id: str
+    item_id: str
     original: ListItem
     service: ShoppingListsService
     expires_at: float
@@ -81,7 +94,21 @@ def _category_order(state, list_id: str, group_id: str) -> list[str]:
 def async_register_services(hass: HomeAssistant) -> None:
     """Register the explicitly invoked, administrator-only test actions."""
     lock = asyncio.Lock()
-    conflict_tests: dict[tuple[str, str], _PreparedConflictTest] = {}
+    conflict_tests: dict[
+        tuple[str, str], _PreparedConflictTest | _PreparedNoteConflictTest
+    ] = {}
+
+    def store_conflict_test(
+        key: tuple[str, str], prepared: _PreparedConflictTest | _PreparedNoteConflictTest
+    ) -> None:
+        conflict_tests[key] = prepared
+
+        def expire_conflict_test() -> None:
+            pending = conflict_tests.get(key)
+            if pending is not None and monotonic() >= pending.expires_at:
+                conflict_tests.pop(key, None)
+
+        asyncio.get_running_loop().call_later(600, expire_conflict_test)
 
     async def conflict_context(call: ServiceCall, *, clear_prepared: bool = False):
         user_id = call.context.user_id
@@ -191,23 +218,51 @@ def async_register_services(hass: HomeAssistant) -> None:
                     "Item assignment could not be prepared safely; no write was sent"
                 )
             key = (entry_id, user_id)
-            conflict_tests[key] = _PreparedConflictTest(
-                list_id,
-                group_id,
-                item_id,
-                category_id,
-                intervening_category_id,
-                original,
-                service,
-                monotonic() + 600,
+            store_conflict_test(
+                key,
+                _PreparedConflictTest(
+                    list_id,
+                    group_id,
+                    item_id,
+                    category_id,
+                    intervening_category_id,
+                    original,
+                    service,
+                    monotonic() + 600,
+                ),
             )
 
-            def expire_conflict_test() -> None:
-                pending = conflict_tests.get(key)
-                if pending is not None and monotonic() >= pending.expires_at:
-                    conflict_tests.pop(key, None)
-
-            asyncio.get_running_loop().call_later(600, expire_conflict_test)
+    async def prepare_test_note_conflict(call: ServiceCall) -> None:
+        async with lock:
+            user_id, entry_id, entry, _, client, list_id, shopping_list = (
+                await conflict_context(call, clear_prepared=True)
+            )
+            item_id = call.data["item_id"]
+            items = [item for item in shopping_list.items if str(item.identifier) == item_id]
+            if (
+                len(items) != 1
+                or str(items[0].name) != "Concurrency POC"
+                or str(items[0].details) != "before"
+            ):
+                raise HomeAssistantError(
+                    "Select the disposable item named Concurrency POC with note 'before'"
+                )
+            original = deepcopy(items[0])
+            test_state = AnyListState(user_id=entry.data[CONF_USER_ID])
+            test_list = deepcopy(shopping_list)
+            del test_list.items[:]
+            test_list.items.append(original)
+            test_state.shopping_lists[list_id] = test_list
+            service = ShoppingListsService(
+                client.transport, test_state, user_id=entry.data[CONF_USER_ID]
+            )
+            await service.set_details(list_id, item_id, "prepared", flush=False)
+            store_conflict_test(
+                (entry_id, user_id),
+                _PreparedNoteConflictTest(
+                    list_id, item_id, original, service, monotonic() + 600
+                ),
+            )
 
     async def submit_test_conflict(call: ServiceCall) -> None:
         async with lock:
@@ -230,7 +285,10 @@ def async_register_services(hass: HomeAssistant) -> None:
                 raise HomeAssistantError("The disposable item is not uniquely present in this list")
             current = deepcopy(items[0])
             original = deepcopy(prepared.original)
-            if prepared.intervening_category_id is None:
+            if (
+                isinstance(prepared, _PreparedNoteConflictTest)
+                or prepared.intervening_category_id is None
+            ):
                 if str(current.details) != "after":
                     raise HomeAssistantError(
                         "Change the disposable item's note to 'after' in AnyList first"
@@ -274,28 +332,29 @@ def async_register_services(hass: HomeAssistant) -> None:
                 raise HomeAssistantError(
                     f"Other item fields changed ({field_names}); no write was sent"
                 )
-            state = coordinator.data
-            group = state.list_category_groups.get(list_id, {}).get(prepared.group_id)
-            category = state.list_categories.get(list_id, {}).get(prepared.category_id)
-            intervening = (
-                state.list_categories.get(list_id, {}).get(prepared.intervening_category_id)
-                if prepared.intervening_category_id is not None
-                else None
-            )
-            if (
-                group is None
-                or str(group.listId) != list_id
-                or category is None
-                or str(category.categoryGroupId) != prepared.group_id
-                or (
-                    prepared.intervening_category_id is not None
-                    and (
-                        intervening is None
-                        or str(intervening.categoryGroupId) != prepared.group_id
-                    )
+            if isinstance(prepared, _PreparedConflictTest):
+                state = coordinator.data
+                group = state.list_category_groups.get(list_id, {}).get(prepared.group_id)
+                category = state.list_categories.get(list_id, {}).get(prepared.category_id)
+                intervening = (
+                    state.list_categories.get(list_id, {}).get(prepared.intervening_category_id)
+                    if prepared.intervening_category_id is not None
+                    else None
                 )
-            ):
-                raise HomeAssistantError("A test category changed; no write was sent")
+                if (
+                    group is None
+                    or str(group.listId) != list_id
+                    or category is None
+                    or str(category.categoryGroupId) != prepared.group_id
+                    or (
+                        prepared.intervening_category_id is not None
+                        and (
+                            intervening is None
+                            or str(intervening.categoryGroupId) != prepared.group_id
+                        )
+                    )
+                ):
+                    raise HomeAssistantError("A test category changed; no write was sent")
 
             # Consume the captured operation before the single allowed submission.
             conflict_tests.pop(key)
@@ -609,6 +668,12 @@ def async_register_services(hass: HomeAssistant) -> None:
         SERVICE_PREPARE_TEST_CONFLICT,
         prepare_test_conflict,
         schema=PREPARE_TEST_CONFLICT_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PREPARE_TEST_NOTE_CONFLICT,
+        prepare_test_note_conflict,
+        schema=PREPARE_TEST_NOTE_CONFLICT_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN,

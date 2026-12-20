@@ -88,6 +88,14 @@ def setup_action(action_module, monkeypatch):
     async def post_proto(endpoint, *, fields, response_type):
         operation = fields["operations"].operations[0]
         if endpoint == "/data/shopping-lists/update":
+            if operation.metadata.handlerId == "set-list-item-details":
+                server_state.get_item(list_id, str(operation.listItemId)).details = (
+                    operation.updatedValue
+                )
+                sent.append((endpoint, deepcopy(operation)))
+                return PB.PBEditOperationResponse(
+                    processedOperations=[operation.metadata.operationId]
+                )
             item = operation.listItem
             server_item = server_state.get_item(list_id, str(operation.listItemId))
             server_item.CopyFrom(item)
@@ -172,6 +180,11 @@ def setup_action(action_module, monkeypatch):
         for registration in hass.services.async_register.call_args_list
         if registration.args[1] == "prepare_test_conflict"
     )
+    prepare_note_handler = next(
+        registration.args[2]
+        for registration in hass.services.async_register.call_args_list
+        if registration.args[1] == "prepare_test_note_conflict"
+    )
     submit_handler = next(
         registration.args[2]
         for registration in hass.services.async_register.call_args_list
@@ -193,6 +206,7 @@ def setup_action(action_module, monkeypatch):
         assign_handler=assign_handler,
         assign_call=assign_call,
         prepare_handler=prepare_handler,
+        prepare_note_handler=prepare_note_handler,
         submit_handler=submit_handler,
         conflict_call=conflict_call,
         submit_call=submit_call,
@@ -467,6 +481,150 @@ async def test_conflict_sends_captured_item_once_after_note_edit(conflict_test, 
     with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
         await test.submit_handler(test.submit_call)
     assert test.transport.post_proto.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_same_note_conflict_sends_original_and_prepared_values_once(
+    conflict_test, action_module
+):
+    test = conflict_test
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+    assert action_module.PREPARE_TEST_NOTE_CONFLICT_SCHEMA(call.data) == call.data
+    await test.prepare_note_handler(call)
+    test.transport.post_proto.assert_not_awaited()
+    test.server_state.get_item("list-1", "item-1").details = "after"
+    await test.submit_handler(test.submit_call)
+
+    endpoint, operation = test.sent[0]
+    assert endpoint == "/data/shopping-lists/update"
+    assert operation.metadata.handlerId == "set-list-item-details"
+    assert operation.originalValue == "before"
+    assert operation.updatedValue == "prepared"
+    assert not operation.HasField("listItem")
+    assert test.coordinator.data.get_item("list-1", "item-1").details == "prepared"
+    with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
+        await test.submit_handler(test.submit_call)
+    assert test.transport.post_proto.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_same_note_conflict_can_show_newer_note_preserved(conflict_test):
+    test = conflict_test
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+    await test.prepare_note_handler(call)
+    test.server_state.get_item("list-1", "item-1").details = "after"
+
+    async def acknowledged_without_applying(endpoint, *, fields, response_type):
+        operation = fields["operations"].operations[0]
+        return PB.PBEditOperationResponse(processedOperations=[operation.metadata.operationId])
+
+    test.transport.post_proto.side_effect = acknowledged_without_applying
+    await test.submit_handler(test.submit_call)
+    assert test.coordinator.data.get_item("list-1", "item-1").details == "after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason", ["non_admin", "wrong_list", "wrong_item", "wrong_note"]
+)
+async def test_same_note_conflict_prepare_rejects_unsafe_requests(
+    conflict_test, action_module, reason
+):
+    test = conflict_test
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+    item = test.server_state.get_item("list-1", "item-1")
+    if reason == "non_admin":
+        test.hass.auth.async_get_user.return_value.is_admin = False
+    elif reason == "wrong_list":
+        test.server_state.shopping_lists["list-1"].name = "Other"
+    elif reason == "wrong_item":
+        item.name = "Another item"
+    else:
+        item.details = "other"
+
+    with pytest.raises(action_module.HomeAssistantError):
+        await test.prepare_note_handler(call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unchanged_note", "other_field", "other_user", "expired"])
+async def test_same_note_conflict_submit_rejects_unsafe_requests(
+    conflict_test, action_module, monkeypatch, reason
+):
+    test = conflict_test
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+    monkeypatch.setattr(action_module, "monotonic", lambda: 100)
+    await test.prepare_note_handler(call)
+    item = test.server_state.get_item("list-1", "item-1")
+    if reason != "unchanged_note":
+        item.details = "after"
+    if reason == "other_field":
+        item.checked = True
+    elif reason == "other_user":
+        test.submit_call.context.user_id = "another-admin"
+    elif reason == "expired":
+        monkeypatch.setattr(action_module, "monotonic", lambda: 700)
+
+    with pytest.raises(action_module.HomeAssistantError):
+        await test.submit_handler(test.submit_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_ack", [False, True])
+async def test_same_note_conflict_uncertain_write_cannot_be_submitted_twice(
+    conflict_test, action_module, missing_ack
+):
+    test = conflict_test
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+    await test.prepare_note_handler(call)
+    test.server_state.get_item("list-1", "item-1").details = "after"
+    if missing_ack:
+        async def unconfirmed(*args, **kwargs):
+            return PB.PBEditOperationResponse()
+
+        test.transport.post_proto.side_effect = unconfirmed
+    else:
+        test.transport.post_proto.side_effect = TransportError("network failed")
+
+    with pytest.raises(action_module.HomeAssistantError, match="check AnyList"):
+        await test.submit_handler(test.submit_call)
+    with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
+        await test.submit_handler(test.submit_call)
+    assert test.transport.post_proto.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_note_prepare_discards_previous_conflict_snapshot(conflict_test, action_module):
+    test = conflict_test
+    await test.prepare_handler(test.conflict_call)
+    test.server_state.get_item("list-1", "item-1").details = "after"
+    call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={"entity_id": "todo.test", "item_id": "item-1"},
+    )
+
+    with pytest.raises(action_module.HomeAssistantError, match="note 'before'"):
+        await test.prepare_note_handler(call)
+    with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
+        await test.submit_handler(test.submit_call)
+    test.transport.post_proto.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -4,10 +4,10 @@ The custom integration scaffold is in `custom_components/anylist_shopping/`.
 
 ## Manual setup
 
-To install version 0.1.8 manually:
+To install version 0.1.10 manually:
 
 1. Back up Home Assistant before changing your production installation.
-2. Download the 0.1.8 source archive from the GitHub release. Copy
+2. Download the 0.1.10 source archive from the GitHub release. Copy
    `custom_components/anylist_shopping/` from the archive into Home Assistant's
    `config/custom_components/anylist_shopping/`.
 3. Restart Home Assistant and add **Anylist Shopping** under **Settings >
@@ -31,7 +31,7 @@ Creating lists, general item editing, and offline writes are not yet implemented
 
 ## Category proof of concept
 
-Version 0.1.8 includes temporary `anylist_shopping.move_test_category`,
+Version 0.1.10 includes temporary `anylist_shopping.move_test_category`,
 `anylist_shopping.create_test_category`, and
 `anylist_shopping.assign_test_item_category` actions. They only accept
 administrator requests for a configured AnyList list named exactly `Test`.
@@ -40,7 +40,7 @@ action adds a named category to the selected category group.
 Other people sharing the list will see successful changes.
 
 If updating manually, back up Home Assistant, copy the entire
-`custom_components/anylist_shopping/` folder from the 0.1.8 release over the
+`custom_components/anylist_shopping/` folder from the 0.1.10 release over the
 installed integration, and restart Home Assistant.
 
 Use Developer Tools > Template to generate the current order. Replace the
@@ -180,7 +180,9 @@ other item fields that changed when the test blocks a write.
 The same-field variant, introduced in 0.1.8, uses the same two actions but
 deliberately sets **different categories** on the disposable item from the two
 clients. A live attempt with 0.1.8 was blocked before writing because the app
-also changed `categoryMatchId`.
+also changed `categoryMatchId`. After release 0.1.9, one live test replaced
+the newer AnyList category assignment with the captured Home Assistant
+assignment in both readbacks. This does not establish general conflict behavior.
 Choose three distinct categories in the same group: the current category, the
 Home Assistant destination, and the intervening AnyList category.
 
@@ -215,3 +217,31 @@ App-side changes may alter additional fields; if the guard blocks the test,
 report the field names instead of retrying automatically. An acknowledgement
 alone does not establish which category won. The test has the same ten-minute
 expiry, single submission, and uncertain-write precautions as the note test.
+
+### Same-note conflict test
+
+The same-note experiment, introduced in 0.1.10, captures a note update with
+original value `before` and destination `prepared`, then submits it after the
+note is changed to `after` in AnyList. It may overwrite the disposable item's
+newer note.
+
+1. On the `Test` list, set the note of `Concurrency POC` to `before`.
+2. As an administrator, prepare the update:
+
+   ```yaml
+   action: anylist_shopping.prepare_test_note_conflict
+   data:
+     entity_id: todo.test
+     item_id: "replace-with-item-id"
+   ```
+
+3. Change only that item's note to `after` in AnyList and wait for Home Assistant
+   to show it. Within ten minutes, run `anylist_shopping.submit_test_conflict`
+   once with the same entity and administrator.
+4. Compare the note in AnyList and Home Assistant. An acknowledgement does not
+   establish which note won. If submission fails or its result is uncertain,
+   check AnyList before starting a new test; do not retry the captured write.
+
+The action rejects other item changes, sends no automatic retry, and has not
+been tested live. A single outcome cannot prove atomic conflict protection,
+retry safety, or behavior for other operations.

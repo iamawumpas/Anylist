@@ -72,9 +72,26 @@ prepare_test_conflict:
       selector:
         text:
 
+prepare_test_note_conflict:
+  name: Prepare test note conflict
+  description: Capture a disposable item's note write without sending it.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+    item_id:
+      name: Disposable item ID
+      required: true
+      selector:
+        text:
+
 submit_test_conflict:
   name: Submit test conflict
-  description: Send the captured stale item once; this may overwrite its note or category.
+  description: Send the captured stale operation once; this may overwrite its note or category.
   fields:
     entity_id:
       name: Shopping list entity
