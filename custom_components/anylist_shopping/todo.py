@@ -1,8 +1,12 @@
-"""Read-only shopping list entity."""
+"""Shopping list entity with locally held edits."""
 
-from homeassistant.components.todo import TodoItem, TodoItemStatus, TodoListEntity
+from uuid import uuid4
+
+from homeassistant.components import persistent_notification
+from homeassistant.components.todo import TodoItem, TodoItemStatus, TodoListEntity, TodoListEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -15,25 +19,68 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Expose the selected list."""
-    coordinator, _ = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([AnylistShoppingList(coordinator, entry)])
+    coordinator, _, pending = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([AnylistShoppingList(coordinator, entry, pending)])
 
 
 class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
-    """An AnyList shopping list with read-only metadata."""
+    """An AnyList shopping list whose edits are held locally."""
 
-    _attr_supported_features = 0
-    _unrecorded_attributes = frozenset({"shopping_items", "categories"})
+    _attr_supported_features = (
+        TodoListEntityFeature.CREATE_TODO_ITEM
+        | TodoListEntityFeature.UPDATE_TODO_ITEM
+        | TodoListEntityFeature.DELETE_TODO_ITEM
+        | TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
+    )
+    _unrecorded_attributes = frozenset({"shopping_items", "categories", "pending_edits"})
 
-    def __init__(self, coordinator, entry: ConfigEntry) -> None:
+    def __init__(self, coordinator, entry: ConfigEntry, pending) -> None:
         super().__init__(coordinator)
         self._list_id = entry.data[CONF_LIST_ID]
         self._attr_unique_id = f"{entry.data[CONF_USER_ID]}_{self._list_id}"
         self._attr_name = entry.title
+        self._pending = pending
+        self._notification_id = f"{DOMAIN}_{entry.entry_id}_pending"
 
     @property
     def available(self) -> bool:
-        return super().available and self._list_id in self.coordinator.data.shopping_lists
+        return self._list_id in self.coordinator.data.shopping_lists
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._pending.set_listener(self._handle_pending_update)
+        self.async_on_remove(self._pending.close)
+        self._update_notification()
+
+    def _handle_pending_update(self) -> None:
+        self.async_write_ha_state()
+        self._update_notification()
+
+    def _handle_coordinator_update(self) -> None:
+        super()._handle_coordinator_update()
+        self._update_notification()
+
+    def _update_notification(self) -> None:
+        operations = self._pending.operations
+        offline = not self.coordinator.last_update_success
+        if not operations and not offline:
+            persistent_notification.async_dismiss(self.hass, self._notification_id)
+            return
+        parts = []
+        if offline:
+            parts.append("AnyList synchronization is unavailable; the shown list may be stale.")
+        if operations:
+            parts.append(
+                f"{len(operations)} edit(s) are held locally and have not been sent to "
+                "AnyList. They will not be sent automatically."
+            )
+            if any(self._pending.status(operation) == "expired" for operation in operations):
+                parts.append("Some edits are older than seven days and remain available for review.")
+            if self._project_items()[1]:
+                parts.append("Some edits conflict with the last known AnyList state.")
+        persistent_notification.async_create(
+            self.hass, " ".join(parts), "AnyList shopping", self._notification_id
+        )
 
     @property
     def name(self) -> str:
@@ -42,61 +89,209 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
-        shopping_list = self.coordinator.data.shopping_lists.get(self._list_id)
-        if shopping_list is None:
+        items, _ = self._project_items()
+        if items is None:
             return None
         return [
             TodoItem(
-                uid=str(item.identifier),
-                summary=str(item.name),
-                description=str(item.details) or None,
+                uid=item_id,
+                summary=item["summary"],
+                description=item["description"] or None,
                 status=(
                     TodoItemStatus.COMPLETED
-                    if item.checked
+                    if item["checked"]
                     else TodoItemStatus.NEEDS_ACTION
                 ),
             )
-            for item in shopping_list.items
+            for item_id, item in items.items()
         ]
+
+    def _server_items(self):
+        shopping_list = self.coordinator.data.shopping_lists.get(self._list_id)
+        if shopping_list is None:
+            return None
+        items = {}
+        for item in shopping_list.items:
+            item_id = str(item.identifier)
+            if not item_id or item_id in items:
+                raise HomeAssistantError("AnyList returned missing or duplicate item IDs")
+            items[item_id] = {
+                "summary": str(item.name),
+                "description": str(item.details),
+                "checked": bool(item.checked),
+            }
+        return items
+
+    def _project_items(self):
+        server = self._server_items()
+        shopping_list = self.coordinator.data.shopping_lists.get(self._list_id)
+        server_wire = {
+            str(item.identifier): item.SerializeToString(deterministic=True).hex()
+            for item in shopping_list.items
+        } if shopping_list is not None else {}
+        operations = self._pending.operations
+        conflicts = set()
+        for operation in operations:
+            baseline = operation["baseline"]
+            if baseline is None:
+                continue
+            current = server.get(operation["item_id"]) if server is not None else None
+            if current is None:
+                conflicts.add(operation["item_id"])
+                continue
+            if operation["kind"] == "delete":
+                if server_wire[operation["item_id"]] != baseline["wire"]:
+                    conflicts.add(operation["item_id"])
+                continue
+            if any(
+                current[field] != baseline[field]
+                and current[field] != operation["values"][field]
+                for field in operation["values"]
+            ):
+                conflicts.add(operation["item_id"])
+        if server is None:
+            return None, conflicts
+        items = {item_id: dict(item) for item_id, item in server.items()}
+        for operation in operations:
+            item_id = operation["item_id"]
+            if item_id in conflicts:
+                continue
+            if operation["kind"] == "create":
+                items[item_id] = dict(operation["values"])
+            elif operation["kind"] == "delete":
+                items.pop(item_id, None)
+            elif item_id in items:
+                items[item_id].update(operation["values"])
+        return items, conflicts
+
+    async def async_create_todo_item(self, item: TodoItem) -> None:
+        if self._server_items() is None:
+            raise HomeAssistantError("The shopping list is unavailable")
+        if not item.summary or not item.summary.strip() or item.due is not None:
+            raise HomeAssistantError("A name is required and due dates are not supported")
+        if item.status not in (None, TodoItemStatus.NEEDS_ACTION, TodoItemStatus.COMPLETED):
+            raise HomeAssistantError("Unsupported item status")
+        values = {
+            "summary": item.summary,
+            "description": item.description or "",
+            "checked": item.status == TodoItemStatus.COMPLETED,
+        }
+        await self._pending.async_enqueue([("create", f"pending_{uuid4().hex}", values, None)])
+
+    async def async_update_todo_item(self, item: TodoItem) -> None:
+        items, conflicts = self._project_items()
+        if not item.uid or items is None or item.uid not in items or item.uid in conflicts:
+            raise HomeAssistantError("Item is missing or has a pending conflict")
+        if item.due is not None:
+            raise HomeAssistantError("Due dates are not supported")
+        if item.summary is None and item.description is None and item.status is None:
+            raise HomeAssistantError("No supported item changes were supplied")
+        current = items[item.uid]
+        values = {}
+        if item.summary is not None:
+            if not item.summary.strip():
+                raise HomeAssistantError("An item name is required")
+            if item.summary != current["summary"]:
+                values["summary"] = item.summary
+        if item.description is not None or (item.summary is not None and item.status is not None):
+            description = item.description or ""
+            if description != current["description"]:
+                values["description"] = description
+        if item.status is not None:
+            if item.status not in (TodoItemStatus.NEEDS_ACTION, TodoItemStatus.COMPLETED):
+                raise HomeAssistantError("Unsupported item status")
+            checked = item.status == TodoItemStatus.COMPLETED
+            if checked != current["checked"]:
+                values["checked"] = checked
+        if not values:
+            return
+        server = self._server_items()
+        baseline = server.get(item.uid) if server is not None else None
+        await self._pending.async_enqueue([("update", item.uid, values, baseline)])
+
+    async def async_delete_todo_items(self, uids: list[str]) -> None:
+        items, conflicts = self._project_items()
+        if not uids or items is None or any(uid not in items or uid in conflicts for uid in uids):
+            raise HomeAssistantError("An item is missing or has a pending conflict")
+        if len(set(uids)) != len(uids):
+            raise HomeAssistantError("Duplicate item IDs are not supported")
+        server = self._server_items()
+        shopping_list = self.coordinator.data.shopping_lists[self._list_id]
+        server_wire = {
+            str(item.identifier): item.SerializeToString(deterministic=True).hex()
+            for item in shopping_list.items
+        }
+        await self._pending.async_enqueue(
+            [
+                (
+                    "delete",
+                    uid,
+                    {},
+                    {**server[uid], "wire": server_wire[uid]}
+                    if server is not None and uid in server
+                    else None,
+                )
+                for uid in uids
+            ]
+        )
 
     @property
     def extra_state_attributes(self) -> dict:
         state = self.coordinator.data
         shopping_list = state.shopping_lists.get(self._list_id)
-        if shopping_list is None:
-            return {}
-        categories = state.list_categories.get(self._list_id, {})
-        return {
-            "categories": [
-                {
-                    "id": str(category.identifier),
-                    "name": str(category.name),
-                    "group_id": str(category.categoryGroupId),
-                    "sort_index": category.sortIndex,
-                }
-                for category in categories.values()
-            ],
-            "shopping_items": [
-                {
-                    "id": str(item.identifier),
-                    "name": str(item.name),
-                    "notes": str(item.details),
-                    "server_mod_time": (
-                        item.serverModTime if item.HasField("serverModTime") else None
-                    ),
-                    "checked": bool(item.checked),
-                    "quantity": str(item.quantityPb.rawQuantity),
-                    "quantity_amount": str(item.quantityPb.amount),
-                    "quantity_unit": str(item.quantityPb.unit),
-                    "category": str(item.category),
-                    "category_assignments": [
-                        {
-                            "category_id": str(assignment.categoryId),
-                            "group_id": str(assignment.categoryGroupId),
-                        }
-                        for assignment in item.categoryAssignments
-                    ],
-                }
-                for item in shopping_list.items
-            ],
+        _, conflicts = self._project_items()
+        pending_edits = []
+        for operation in self._pending.operations:
+            status = self._pending.status(operation)
+            expired = status == "expired"
+            if operation["item_id"] in conflicts:
+                status = "conflict"
+            pending_edits.append(
+                {key: value for key, value in operation.items() if key != "baseline"}
+                | {"status": status, "expired": expired}
+            )
+        attributes = {
+            "connection_status": "online" if self.coordinator.last_update_success else "offline",
+            "pending_edit_count": len(pending_edits),
+            "pending_edits": pending_edits,
         }
+        if shopping_list is None:
+            return attributes
+        categories = state.list_categories.get(self._list_id, {})
+        attributes.update(
+            {
+                "categories": [
+                    {
+                        "id": str(category.identifier),
+                        "name": str(category.name),
+                        "group_id": str(category.categoryGroupId),
+                        "sort_index": category.sortIndex,
+                    }
+                    for category in categories.values()
+                ],
+                "shopping_items": [
+                    {
+                        "id": str(item.identifier),
+                        "name": str(item.name),
+                        "notes": str(item.details),
+                        "server_mod_time": (
+                            item.serverModTime if item.HasField("serverModTime") else None
+                        ),
+                        "checked": bool(item.checked),
+                        "quantity": str(item.quantityPb.rawQuantity),
+                        "quantity_amount": str(item.quantityPb.amount),
+                        "quantity_unit": str(item.quantityPb.unit),
+                        "category": str(item.category),
+                        "category_assignments": [
+                            {
+                                "category_id": str(assignment.categoryId),
+                                "group_id": str(assignment.categoryGroupId),
+                            }
+                            for assignment in item.categoryAssignments
+                        ],
+                    }
+                    for item in shopping_list.items
+                ],
+            }
+        )
+        return attributes

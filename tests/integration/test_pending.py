@@ -1,0 +1,293 @@
+"""Tests for held shopping-list edits and cached data."""
+
+from copy import deepcopy
+import asyncio
+import importlib.util
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+
+from aioanylist.proto import ListItem, PBListCategory, ShoppingList
+from aioanylist.state import AnyListState
+import pytest
+
+HASS = SimpleNamespace(is_stopping=False)
+
+
+@pytest.fixture
+def pending_module(monkeypatch):
+    modules = {}
+    for name in (
+        "homeassistant",
+        "homeassistant.exceptions",
+        "homeassistant.helpers",
+        "homeassistant.helpers.storage",
+        "pending_test",
+        "pending_test.const",
+    ):
+        modules[name] = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, modules[name])
+
+    class FakeStore:
+        saved = {}
+        fail = False
+        fail_silently = False
+
+        def __init__(self, hass, version, key, **kwargs):
+            self.key = key
+            assert kwargs == {"private": True, "atomic_writes": True}
+
+        async def async_load(self):
+            return deepcopy(self.saved.get(self.key))
+
+        async def async_save(self, data):
+            if self.fail:
+                raise OSError("storage failure")
+            if self.fail_silently:
+                return
+            self.saved[self.key] = deepcopy(data)
+
+    modules["homeassistant.exceptions"].HomeAssistantError = type(
+        "HomeAssistantError", (Exception,), {}
+    )
+    modules["homeassistant.helpers.storage"].Store = FakeStore
+    modules["pending_test.const"].DOMAIN = "anylist_shopping"
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "anylist_shopping"
+        / "pending.py"
+    )
+    spec = importlib.util.spec_from_file_location("pending_test.pending", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.FakeStore = FakeStore
+    return module
+
+
+def make_state():
+    state = AnyListState(user_id="user-1")
+    shopping_list = ShoppingList(identifier="list-1", name="Groceries")
+    shopping_list.items.append(
+        ListItem(identifier="item-1", name="Milk", details="Whole", checked=False)
+    )
+    state.shopping_lists["list-1"] = shopping_list
+    state.list_categories["list-1"] = {
+        "cat-1": PBListCategory(identifier="cat-1", name="Dairy", categoryGroupId="group-1")
+    }
+    return state
+
+
+@pytest.mark.asyncio
+async def test_queue_and_snapshot_survive_restart_and_stay_isolated(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await pending.async_save_snapshot(make_state())
+    baseline = {"summary": "Milk", "description": "Whole", "checked": False}
+    await pending.async_enqueue([("update", "item-1", {"checked": True}, baseline)])
+
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.operations[0]["values"] == {"checked": True}
+    assert restored.snapshot().shopping_lists["list-1"].items[0].name == "Milk"
+    assert restored.snapshot().list_categories["list-1"]["cat-1"].name == "Dairy"
+    assert restored.status(restored.operations[0]) == "held"
+
+    other = pending_module.PendingEdits(HASS, "entry-2", "user-1", "list-2")
+    await other.async_load()
+    assert other.operations == []
+    assert other.snapshot() is None
+    wrong_account = pending_module.PendingEdits(HASS, "entry-1", "other", "list-1")
+    with pytest.raises(pending_module.HomeAssistantError, match="different list"):
+        await wrong_account.async_load()
+
+
+@pytest.mark.asyncio
+async def test_failed_storage_does_not_accept_or_lose_edit(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None)]
+    )
+    before = pending.operations
+    pending._store.fail = True
+    with pytest.raises(OSError, match="storage failure"):
+        await pending.async_enqueue([("delete", "local-1", {}, None)])
+    assert pending.operations == before
+    assert pending._store.saved[pending._store.key]["operations"] == before
+
+
+@pytest.mark.asyncio
+async def test_silently_failed_store_write_is_reported(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    pending._store.fail_silently = True
+    with pytest.raises(pending_module.HomeAssistantError, match="verify"):
+        await pending.async_enqueue(
+            [
+                (
+                    "create",
+                    "local-1",
+                    {"summary": "Milk", "description": "", "checked": False},
+                    None,
+                )
+            ]
+        )
+    assert pending.operations == []
+
+
+@pytest.mark.asyncio
+async def test_uncertain_write_blocks_further_saves_until_reload(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+
+    async def failed_verification():
+        raise OSError("read failure")
+
+    pending._verification_store.async_load = failed_verification
+    change = [("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None)]
+    with pytest.raises(OSError, match="read failure"):
+        await pending.async_enqueue(change)
+    with pytest.raises(pending_module.HomeAssistantError, match="uncertain"):
+        await pending.async_enqueue(change)
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert len(restored.operations) == 1
+
+
+@pytest.mark.asyncio
+async def test_edit_is_rejected_when_home_assistant_is_stopping(pending_module):
+    pending = pending_module.PendingEdits(
+        SimpleNamespace(is_stopping=True), "entry-1", "user-1", "list-1"
+    )
+    await pending.async_load()
+    with pytest.raises(pending_module.HomeAssistantError, match="stopping"):
+        await pending.async_enqueue(
+            [
+                (
+                    "create",
+                    "local-1",
+                    {"summary": "Milk", "description": "", "checked": False},
+                    None,
+                )
+            ]
+        )
+    assert pending.operations == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_save_does_not_leave_memory_and_storage_out_of_sync(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    original_save = pending._store.async_save
+
+    async def delayed_save(data):
+        started.set()
+        await release.wait()
+        await original_save(data)
+
+    pending._store.async_save = delayed_save
+    task = asyncio.create_task(
+        pending.async_enqueue(
+            [
+                (
+                    "create",
+                    "local-1",
+                    {"summary": "Milk", "description": "", "checked": False},
+                    None,
+                )
+            ]
+        )
+    )
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.operations == pending.operations
+    assert len(restored.operations) == 1
+
+
+@pytest.mark.asyncio
+async def test_expired_edits_remain_stored_and_can_be_discarded(pending_module, monkeypatch):
+    monkeypatch.setattr(pending_module, "time", lambda: 100.0)
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None)]
+    )
+    operation = pending.operations[0]
+    monkeypatch.setattr(pending_module, "time", lambda: 100.0 + pending_module.MAX_AGE)
+    assert pending.status(operation) == "expired"
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.operations == [operation]
+    await restored.async_discard(operation["id"])
+    assert restored.operations == []
+    with pytest.raises(pending_module.HomeAssistantError, match="not found"):
+        await restored.async_discard(operation["id"])
+
+
+@pytest.mark.asyncio
+async def test_cannot_discard_create_before_dependent_edits(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await pending.async_enqueue(
+        [
+            ("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None),
+            ("update", "local-1", {"checked": True}, None),
+        ]
+    )
+    create, update = pending.operations
+    with pytest.raises(pending_module.HomeAssistantError, match="later edits"):
+        await pending.async_discard(create["id"])
+    await pending.async_discard(update["id"])
+    await pending.async_discard(create["id"])
+    assert pending.operations == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_snapshot_and_edits_do_not_overwrite_each_other(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await asyncio.gather(
+        pending.async_save_snapshot(make_state()),
+        *(
+            pending.async_enqueue(
+                [
+                    (
+                        "create",
+                        f"local-{index}",
+                        {"summary": f"Item {index}", "description": "", "checked": False},
+                        None,
+                    )
+                ]
+            )
+            for index in range(5)
+        ),
+    )
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert len(restored.operations) == 5
+    assert restored.snapshot().shopping_lists["list-1"].name == "Groceries"
+
+
+@pytest.mark.asyncio
+async def test_invalid_stored_edit_is_reported_instead_of_discarded(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None)]
+    )
+    saved = pending._store.saved[pending._store.key]
+    saved["operations"][0]["values"]["unsupported"] = "value"
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    with pytest.raises(pending_module.HomeAssistantError, match="invalid"):
+        await restored.async_load()
+    assert saved["operations"][0]["values"]["unsupported"] == "value"

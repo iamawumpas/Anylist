@@ -1,0 +1,280 @@
+"""Persistent, non-sending queue for shopping-list edit intentions."""
+
+import asyncio
+from copy import deepcopy
+from math import isfinite
+from time import time
+from typing import Any
+from uuid import uuid4
+
+from aioanylist.proto import PBListCategory, ShoppingList
+from aioanylist.state import AnyListState
+from google.protobuf.json_format import MessageToDict, ParseDict
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
+import voluptuous as vol
+
+from .const import DOMAIN
+
+MAX_AGE = 7 * 24 * 60 * 60
+_ITEM_FIELDS = {
+    vol.Required("summary"): str,
+    vol.Required("description"): str,
+    vol.Required("checked"): bool,
+    vol.Optional("wire"): str,
+}
+_ITEM_VALUES = vol.Schema(
+    {
+        vol.Optional("summary"): vol.All(str, vol.Length(min=1)),
+        vol.Optional("description"): str,
+        vol.Optional("checked"): bool,
+    }
+)
+
+
+def _validate_operation(operation: dict[str, Any]) -> dict[str, Any]:
+    values = _ITEM_VALUES(operation["values"])
+    kind = operation["kind"]
+    if kind == "create":
+        if set(values) != {"summary", "description", "checked"} or operation["baseline"] is not None:
+            raise vol.Invalid("Invalid pending creation")
+    elif kind == "update" and not values:
+        raise vol.Invalid("Invalid pending update")
+    elif kind == "delete" and values:
+        raise vol.Invalid("Invalid pending deletion")
+    if kind == "delete" and operation["baseline"] is not None:
+        if "wire" not in operation["baseline"]:
+            raise vol.Invalid("Pending deletion is missing its item baseline")
+    if not isfinite(operation["created_at"]):
+        raise vol.Invalid("Invalid pending edit timestamp")
+    operation["values"] = values
+    return operation
+
+
+_OPERATION_SCHEMA = vol.Schema(
+    vol.All(
+        {
+            vol.Required("id"): vol.All(str, vol.Length(min=1)),
+            vol.Required("kind"): vol.In(("create", "update", "delete")),
+            vol.Required("item_id"): vol.All(str, vol.Length(min=1)),
+            vol.Required("values"): dict,
+            vol.Required("baseline"): vol.Any(None, _ITEM_FIELDS),
+            vol.Required("created_at"): vol.All(vol.Coerce(float), vol.Range(min=0)),
+        },
+        _validate_operation,
+    )
+)
+
+
+def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ids = set()
+    created = set()
+    for operation in operations:
+        if operation["id"] in ids:
+            raise vol.Invalid("Duplicate pending edit ID")
+        ids.add(operation["id"])
+        if operation["kind"] == "create":
+            if operation["item_id"] in created:
+                raise vol.Invalid("Duplicate pending item ID")
+            created.add(operation["item_id"])
+        elif operation["baseline"] is None and operation["item_id"] not in created:
+            raise vol.Invalid("Pending item creation is missing")
+    return operations
+
+
+_STORAGE_SCHEMA = vol.Schema(
+    {
+        vol.Required("user_id"): str,
+        vol.Required("list_id"): str,
+        vol.Required("snapshot"): vol.Any(
+            None,
+            {
+                vol.Required("list"): dict,
+                vol.Required("categories"): [dict],
+            },
+        ),
+        vol.Required("operations"): vol.All([_OPERATION_SCHEMA], _validate_operations),
+    }
+)
+
+
+class PendingEdits:
+    """Persist intentions and a last successful list snapshot without sending writes."""
+
+    def __init__(self, hass, entry_id: str, user_id: str, list_id: str) -> None:
+        self._hass = hass
+        self.user_id = user_id
+        self.list_id = list_id
+        key = f"{DOMAIN}_{entry_id}"
+        self._store = Store(hass, 1, key, private=True, atomic_writes=True)
+        self._verification_store = Store(hass, 1, key, private=True, atomic_writes=True)
+        self._lock = asyncio.Lock()
+        self._data: dict[str, Any] = {
+            "user_id": user_id,
+            "list_id": list_id,
+            "snapshot": None,
+            "operations": [],
+        }
+        self._listener = None
+        self._expiry_handle: asyncio.TimerHandle | None = None
+        self._write_uncertain = False
+
+    async def async_load(self) -> None:
+        raw = await self._store.async_load()
+        if raw is not None:
+            try:
+                data = _STORAGE_SCHEMA(raw)
+            except vol.Invalid as err:
+                raise HomeAssistantError("Stored AnyList edits are invalid") from err
+            if data["user_id"] != self.user_id or data["list_id"] != self.list_id:
+                raise HomeAssistantError("Stored AnyList edits belong to a different list")
+            self._data = data
+
+    def snapshot(self) -> AnyListState | None:
+        snapshot = self._data["snapshot"]
+        if snapshot is None:
+            return None
+        shopping_list = ParseDict(snapshot["list"], ShoppingList())
+        if str(shopping_list.identifier) != self.list_id:
+            raise HomeAssistantError("Stored AnyList snapshot belongs to a different list")
+        categories = [ParseDict(data, PBListCategory()) for data in snapshot["categories"]]
+        state = AnyListState(user_id=self.user_id)
+        state.shopping_lists[self.list_id] = shopping_list
+        state.list_categories[self.list_id] = {
+            str(category.identifier): category for category in categories
+        }
+        return state
+
+    async def async_save_snapshot(self, state: AnyListState) -> None:
+        shopping_list = state.shopping_lists.get(self.list_id)
+        snapshot = None
+        if shopping_list is not None:
+            snapshot = {
+                "list": MessageToDict(shopping_list, preserving_proto_field_name=True),
+                "categories": [
+                    MessageToDict(category, preserving_proto_field_name=True)
+                    for category in state.list_categories.get(self.list_id, {}).values()
+                ],
+            }
+        async with self._lock:
+            data = deepcopy(self._data)
+            data["snapshot"] = snapshot
+            await self._save(data)
+            self._data = data
+
+    @property
+    def operations(self) -> list[dict[str, Any]]:
+        return deepcopy(self._data["operations"])
+
+    async def async_enqueue(
+        self, changes: list[tuple[str, str, dict[str, Any], dict[str, Any] | None]]
+    ) -> None:
+        async with self._lock:
+            data = deepcopy(self._data)
+            for kind, item_id, values, baseline in changes:
+                operation = _OPERATION_SCHEMA(
+                    {
+                        "id": uuid4().hex,
+                        "kind": kind,
+                        "item_id": item_id,
+                        "values": values,
+                        "baseline": baseline,
+                        "created_at": time(),
+                    }
+                )
+                data["operations"].append(operation)
+            _validate_operations(data["operations"])
+            await self._save(data)
+            self._data = data
+        self._changed()
+
+    async def async_discard(self, operation_id: str) -> None:
+        async with self._lock:
+            data = deepcopy(self._data)
+            operations = data["operations"]
+            index = next(
+                (index for index, operation in enumerate(operations) if operation["id"] == operation_id),
+                None,
+            )
+            if index is None:
+                raise HomeAssistantError("Pending edit not found")
+            if any(
+                operation["item_id"] == operations[index]["item_id"]
+                for operation in operations[index + 1 :]
+            ):
+                raise HomeAssistantError("Discard later edits to this item first")
+            del operations[index]
+            _validate_operations(operations)
+            await self._save(data)
+            self._data = data
+        self._changed()
+
+    async def async_remove(self) -> None:
+        await self._store.async_remove()
+
+    async def _save(self, data: dict[str, Any]) -> None:
+        if self._hass.is_stopping:
+            raise HomeAssistantError("Home Assistant is stopping; the edit was not saved")
+        if self._write_uncertain:
+            raise HomeAssistantError("AnyList storage is uncertain; reload the integration")
+
+        task = asyncio.create_task(self._save_verified(data))
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception:
+                break
+        try:
+            task.result()
+        except BaseException:
+            self._write_uncertain = True
+            raise
+        if cancelled:
+            self._data = data
+            self._changed()
+            raise asyncio.CancelledError
+
+    async def _save_verified(self, data: dict[str, Any]) -> None:
+        if self._hass.is_stopping:
+            raise HomeAssistantError("Home Assistant is stopping; the edit was not saved")
+        await self._store.async_save(data)
+        if await self._verification_store.async_load() != data:
+            raise HomeAssistantError("Unable to verify that AnyList data was saved")
+
+    def status(self, operation: dict[str, Any]) -> str:
+        return "expired" if time() >= operation["created_at"] + MAX_AGE else "held"
+
+    def set_listener(self, listener) -> None:
+        self._listener = listener
+        self._schedule_expiry()
+
+    def close(self) -> None:
+        self._listener = None
+        if self._expiry_handle is not None:
+            self._expiry_handle.cancel()
+            self._expiry_handle = None
+
+    def _changed(self) -> None:
+        self._schedule_expiry()
+        if self._listener is not None:
+            self._listener()
+
+    def _schedule_expiry(self) -> None:
+        if self._expiry_handle is not None:
+            self._expiry_handle.cancel()
+            self._expiry_handle = None
+        if self._listener is None:
+            return
+        now = time()
+        deadlines = [
+            operation["created_at"] + MAX_AGE
+            for operation in self._data["operations"]
+            if operation["created_at"] + MAX_AGE > now
+        ]
+        if deadlines:
+            self._expiry_handle = asyncio.get_running_loop().call_later(
+                max(0, min(deadlines) - now), self._changed
+            )

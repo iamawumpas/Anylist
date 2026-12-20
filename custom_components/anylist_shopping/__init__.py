@@ -7,33 +7,63 @@ from aioanylist import AnyListClient, AnyListError, AuthenticationError, AuthTok
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, Platform
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+import voluptuous as vol
 
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_CLIENT_ID,
+    CONF_LIST_ID,
     CONF_REFRESH_TOKEN,
     CONF_USER_ID,
     CONF_USER_LOCALE,
     DOMAIN,
 )
-from .services import async_register_services
+from .pending import PendingEdits
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.TODO]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Register the temporary category-order proof-of-concept action."""
-    async_register_services(hass)
+    """Register the pending-edit discard action."""
+
+    async def discard_pending_edit(call: ServiceCall) -> None:
+        user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
+        if user is None or not user.is_admin:
+            raise HomeAssistantError("Only an administrator can discard a pending edit")
+        entity = er.async_get(hass).async_get(call.data["entity_id"])
+        if entity is None or entity.platform != DOMAIN or not entity.config_entry_id:
+            raise HomeAssistantError("Select an Anylist Shopping entity")
+        runtime = hass.data.get(DOMAIN, {}).get(entity.config_entry_id)
+        if runtime is None:
+            raise HomeAssistantError("The selected integration is not loaded")
+        _, _, pending = runtime
+        await pending.async_discard(call.data["operation_id"])
+
+    hass.services.async_register(
+        DOMAIN,
+        "discard_pending_edit",
+        discard_pending_edit,
+        schema=vol.Schema(
+            {
+                vol.Required("entity_id"): cv.entity_id,
+                vol.Required("operation_id"): cv.string,
+            }
+        ),
+    )
     return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Connect using the stored session and load the selected list."""
+
+    pending = PendingEdits(hass, entry.entry_id, entry.data[CONF_USER_ID], entry.data[CONF_LIST_ID])
+    await pending.async_load()
 
     async def save_tokens(tokens: AuthTokens | None) -> None:
         if tokens is not None:
@@ -62,12 +92,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def update_data():
         try:
             if not client.state.loaded_once:
-                return await client.load(load_tag_data=False, restore_pending=False)
-            return await client.refresh()
+                state = await client.load(load_tag_data=False, restore_pending=False)
+            else:
+                state = await client.refresh()
         except AuthenticationError as err:
             raise ConfigEntryAuthFailed("AnyList authentication failed") from err
         except (AnyListError, TimeoutError) as err:
             raise UpdateFailed("Unable to refresh AnyList data") from err
+        await pending.async_save_snapshot(state)
+        return state
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -79,8 +112,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     setup_complete = False
     try:
-        await coordinator.async_config_entry_first_refresh()
-        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = (coordinator, client)
+        try:
+            await coordinator.async_config_entry_first_refresh()
+        except ConfigEntryNotReady as err:
+            if not isinstance(err.__cause__, UpdateFailed):
+                raise
+            snapshot = pending.snapshot()
+            if snapshot is None:
+                raise
+            coordinator.data = snapshot
+            _LOGGER.warning("AnyList is unavailable; using the last saved shopping list")
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = (coordinator, client, pending)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         setup_complete = True
     finally:
@@ -94,6 +136,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload the entity and close the client."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    _, client = hass.data[DOMAIN].pop(entry.entry_id)
+    _, client, pending = hass.data[DOMAIN].pop(entry.entry_id)
+    pending.close()
     await client.close()
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove cached list data and held edits when the entry is deleted."""
+    pending = PendingEdits(hass, entry.entry_id, entry.data[CONF_USER_ID], entry.data[CONF_LIST_ID])
+    await pending.async_remove()

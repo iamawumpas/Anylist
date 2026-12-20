@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- Hold shopping-list additions, edits, checks and removals in Home Assistant
+  storage, with a local preview and an administrator action to discard edits.
+- Cache the last retrieved list and categories for offline startup and show
+  connection, pending-edit, conflict and expiry status.
+
+### Changed
+
+- To prevent overwriting newer AnyList data, held edits are not sent to AnyList,
+  even when connected. Edits older than seven days remain available for review.
+- After release 0.1.10, a live note-conflict test replaced a newer AnyList note
+  despite supplying the previous value. This does not establish general
+  conflict behavior.
+- Automated integration and card structure checks passed. The new queue has
+  not yet been validated in a live Home Assistant installation.
+
+### Removed
+
+- Remove the temporary category and conflict proof-of-concept actions.
+
 ## 0.1.10
 
 ### Added
