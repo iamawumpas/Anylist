@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.8
+
+### Added
+
+- Extend the administrator-only disposable-item conflict test to stage a
+  category change, then submit it after a different category was selected in
+  AnyList. This can investigate competing edits to the same category field.
+- The new test is not yet live-verified, can overwrite the test item's category,
+  and has no offline queue or automatic retry.
+
+### Changed
+
+- After release 0.1.7, a live different-field test left the newer AnyList note
+  intact while moving the item to the category requested by Home Assistant. The
+  item modification timestamp was unavailable. This does not establish general
+  conflict or timestamp behavior.
+
 ## 0.1.7
 
 ### Changed

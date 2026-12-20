@@ -65,10 +65,16 @@ prepare_test_conflict:
       required: true
       selector:
         text:
+    intervening_category_id:
+      name: Intervening category ID
+      description: Optional different category to set in AnyList for a same-field conflict test.
+      required: false
+      selector:
+        text:
 
 submit_test_conflict:
   name: Submit test conflict
-  description: Send the captured stale item once; this may overwrite its note.
+  description: Send the captured stale item once; this may overwrite its note or category.
   fields:
     entity_id:
       name: Shopping list entity

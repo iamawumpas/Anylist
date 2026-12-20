@@ -507,6 +507,100 @@ async def test_conflict_readback_can_show_server_merged_newer_note(conflict_test
 
 
 @pytest.mark.asyncio
+async def test_same_category_conflict_sends_captured_assignment_once(
+    conflict_test, action_module
+):
+    test = conflict_test
+    test.conflict_call.data["intervening_category_id"] = "c"
+    assert action_module.PREPARE_TEST_CONFLICT_SCHEMA(test.conflict_call.data)[
+        "intervening_category_id"
+    ] == "c"
+    await test.prepare_handler(test.conflict_call)
+    test.transport.post_proto.assert_not_awaited()
+
+    item = test.server_state.get_item("list-1", "item-1")
+    item.categoryAssignments[0].categoryId = "c"
+    item.serverModTime = 20
+    await test.submit_handler(test.submit_call)
+
+    endpoint, sent_item = test.sent[0]
+    assert endpoint == "/data/shopping-lists/update"
+    assert sent_item.categoryAssignments[0].categoryId == "b"
+    assert sent_item.details == "before"
+    assert test.coordinator.data.get_item("list-1", "item-1").categoryAssignments[0].categoryId == "b"
+    with pytest.raises(action_module.HomeAssistantError, match="No current conflict test"):
+        await test.submit_handler(test.submit_call)
+    assert test.transport.post_proto.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_same_category_conflict_can_show_newer_assignment_preserved(conflict_test):
+    test = conflict_test
+    test.conflict_call.data["intervening_category_id"] = "c"
+    await test.prepare_handler(test.conflict_call)
+    test.server_state.get_item("list-1", "item-1").categoryAssignments[0].categoryId = "c"
+
+    async def acknowledged_without_applying(endpoint, *, fields, response_type):
+        operation = fields["operations"].operations[0]
+        return PB.PBEditOperationResponse(processedOperations=[operation.metadata.operationId])
+
+    test.transport.post_proto.side_effect = acknowledged_without_applying
+    await test.submit_handler(test.submit_call)
+    assert test.coordinator.data.get_item("list-1", "item-1").categoryAssignments[0].categoryId == "c"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intervening", ["a", "b", "missing", "other-group-category"])
+async def test_same_category_conflict_rejects_invalid_intervening_category(
+    conflict_test, action_module, intervening
+):
+    test = conflict_test
+    test.server_state.list_categories["list-1"]["other-group-category"] = PBListCategory(
+        identifier="other-group-category", categoryGroupId="other-group"
+    )
+    test.conflict_call.data["intervening_category_id"] = intervening
+    with pytest.raises(action_module.HomeAssistantError, match="intervening category"):
+        await test.prepare_handler(test.conflict_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["unchanged", "wrong_category", "note", "other_assignment"])
+async def test_same_category_conflict_rejects_unexpected_changes(
+    conflict_test, action_module, reason
+):
+    test = conflict_test
+    test.conflict_call.data["intervening_category_id"] = "c"
+    await test.prepare_handler(test.conflict_call)
+    item = test.server_state.get_item("list-1", "item-1")
+    if reason != "unchanged":
+        item.categoryAssignments[0].categoryId = "b" if reason == "wrong_category" else "c"
+    if reason == "note":
+        item.details = "after"
+    elif reason == "other_assignment":
+        item.categoryAssignments[1].categoryId = "changed"
+
+    with pytest.raises(action_module.HomeAssistantError, match="no write was sent"):
+        await test.submit_handler(test.submit_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_same_category_conflict_rejects_removed_intervening_category(
+    conflict_test, action_module
+):
+    test = conflict_test
+    test.conflict_call.data["intervening_category_id"] = "c"
+    await test.prepare_handler(test.conflict_call)
+    test.server_state.get_item("list-1", "item-1").categoryAssignments[0].categoryId = "c"
+    del test.server_state.list_categories["list-1"]["c"]
+
+    with pytest.raises(action_module.HomeAssistantError, match="test category changed"):
+        await test.submit_handler(test.submit_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_failed_prepare_discards_previous_conflict_snapshot(conflict_test, action_module):
     test = conflict_test
     await test.prepare_handler(test.conflict_call)
