@@ -212,8 +212,17 @@ def async_register_services(hass: HomeAssistant) -> None:
                 item.ClearField("details")
                 item.ClearField("serverModTime")
             if current != original:
+                current_fields = {field.name: value for field, value in current.ListFields()}
+                original_fields = {field.name: value for field, value in original.ListFields()}
+                missing = object()
+                changed_fields = sorted(
+                    name
+                    for name in current_fields.keys() | original_fields.keys()
+                    if current_fields.get(name, missing) != original_fields.get(name, missing)
+                )
+                field_names = ", ".join(changed_fields) or "unrecognized fields"
                 raise HomeAssistantError(
-                    "Other item fields changed; no write was sent"
+                    f"Other item fields changed ({field_names}); no write was sent"
                 )
             state = coordinator.data
             group = state.list_category_groups.get(list_id, {}).get(prepared.group_id)

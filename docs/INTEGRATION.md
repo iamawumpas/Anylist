@@ -4,10 +4,10 @@ The custom integration scaffold is in `custom_components/anylist_shopping/`.
 
 ## Manual setup
 
-To install version 0.1.6 manually:
+To install version 0.1.7 manually:
 
 1. Back up Home Assistant before changing your production installation.
-2. Download the 0.1.6 source archive from the GitHub release. Copy
+2. Download the 0.1.7 source archive from the GitHub release. Copy
    `custom_components/anylist_shopping/` from the archive into Home Assistant's
    `config/custom_components/anylist_shopping/`.
 3. Restart Home Assistant and add **Anylist Shopping** under **Settings >
@@ -31,7 +31,7 @@ Creating lists, general item editing, and offline writes are not yet implemented
 
 ## Category proof of concept
 
-Version 0.1.6 includes temporary `anylist_shopping.move_test_category`,
+Version 0.1.7 includes temporary `anylist_shopping.move_test_category`,
 `anylist_shopping.create_test_category`, and
 `anylist_shopping.assign_test_item_category` actions. They only accept
 administrator requests for a configured AnyList list named exactly `Test`.
@@ -40,7 +40,7 @@ action adds a named category to the selected category group.
 Other people sharing the list will see successful changes.
 
 If updating manually, back up Home Assistant, copy the entire
-`custom_components/anylist_shopping/` folder from the 0.1.6 release over the
+`custom_components/anylist_shopping/` folder from the 0.1.7 release over the
 installed integration, and restart Home Assistant.
 
 Use Developer Tools > Template to generate the current order. Replace the
@@ -128,7 +128,8 @@ The temporary `prepare_test_conflict` and `submit_test_conflict` actions
 intentionally submit an item captured before an AnyList edit. **The test may
 overwrite the item's note.** Use only the disposable `Test` list and an item
 named exactly `Concurrency POC`; never use real shopping information. These
-actions are included in release 0.1.6 and have not yet been verified live.
+actions were introduced in 0.1.6. A live test was blocked before writing;
+the outcome of a concurrent write has not yet been verified.
 
 1. In AnyList, create `Concurrency POC` on `Test`, set its note to `before`,
    and assign it to a category. Choose a different destination category in the
@@ -169,3 +170,6 @@ not `after`, any other item field has changed, or the destination category is
 no longer valid. Another edit between this check and the write can still race.
 There is no offline queue or automatic retry; after a timeout, missing
 acknowledgement, or failed readback, check AnyList before starting a new test.
+
+From version 0.1.7, the diagnostic reports the names, but not the values, of
+other item fields that changed when the test blocks a write.

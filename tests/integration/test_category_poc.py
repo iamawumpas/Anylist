@@ -569,6 +569,27 @@ async def test_conflict_submit_rejects_unexpected_changes(
 
 
 @pytest.mark.asyncio
+async def test_conflict_reports_changed_field_names_without_values(conflict_test, action_module):
+    test = conflict_test
+    await test.prepare_handler(test.conflict_call)
+    item = test.server_state.get_item("list-1", "item-1")
+    item.details = "after"
+    item.serverModTime = 20
+    item.name = "other item name"
+    item.checked = True
+    item.quantityPb.rawQuantity = "3"
+    item.categoryAssignments[1].categoryId = "changed-category"
+
+    with pytest.raises(action_module.HomeAssistantError) as error:
+        await test.submit_handler(test.submit_call)
+    assert str(error.value) == (
+        "Other item fields changed (categoryAssignments, checked, name, quantityPb); "
+        "no write was sent"
+    )
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing_ack", [False, True])
 async def test_conflict_uncertain_write_cannot_be_submitted_twice(
     conflict_test, action_module, missing_ack

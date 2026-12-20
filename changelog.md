@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.7
+
+### Changed
+
+- The controlled conflict test reports the names of other changed item fields
+  when it blocks a write, without exposing their values. The safety check still
+  prevents the write.
+- After release 0.1.6, the first live conflict test was blocked before writing
+  because another item field had changed. The new diagnostic and the outcome
+  of a concurrent write have not yet been verified live.
+
 ## 0.1.6
 
 ### Added
