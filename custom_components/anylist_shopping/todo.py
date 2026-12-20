@@ -81,6 +81,9 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
                     "id": str(item.identifier),
                     "name": str(item.name),
                     "notes": str(item.details),
+                    "server_mod_time": (
+                        item.serverModTime if item.HasField("serverModTime") else None
+                    ),
                     "checked": bool(item.checked),
                     "quantity": str(item.quantityPb.rawQuantity),
                     "quantity_amount": str(item.quantityPb.amount),

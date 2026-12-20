@@ -60,6 +60,7 @@ def entity_module(monkeypatch):
 
 def test_list_exposes_items_and_category_metadata(entity_module):
     item = ListItem(identifier="item-1", name="Milk", details="Whole", checked=True)
+    item.serverModTime = 123.0
     item.quantityPb.rawQuantity = "2"
     assignment = item.categoryAssignments.add()
     assignment.categoryId = "cat-1"
@@ -82,6 +83,7 @@ def test_list_exposes_items_and_category_metadata(entity_module):
     assert entity.todo_items[0].status == "completed"
     assert entity.todo_items[0].description == "Whole"
     assert entity.extra_state_attributes["shopping_items"][0]["quantity"] == "2"
+    assert entity.extra_state_attributes["shopping_items"][0]["server_mod_time"] == 123.0
     assert entity.extra_state_attributes["shopping_items"][0]["category_assignments"] == [
         {"category_id": "cat-1", "group_id": "group-1"}
     ]

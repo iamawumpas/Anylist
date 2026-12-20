@@ -4,10 +4,10 @@ The custom integration scaffold is in `custom_components/anylist_shopping/`.
 
 ## Manual setup
 
-To install version 0.1.5 manually:
+To install version 0.1.6 manually:
 
 1. Back up Home Assistant before changing your production installation.
-2. Download the 0.1.5 source archive from the GitHub release. Copy
+2. Download the 0.1.6 source archive from the GitHub release. Copy
    `custom_components/anylist_shopping/` from the archive into Home Assistant's
    `config/custom_components/anylist_shopping/`.
 3. Restart Home Assistant and add **Anylist Shopping** under **Settings >
@@ -31,7 +31,7 @@ Creating lists, general item editing, and offline writes are not yet implemented
 
 ## Category proof of concept
 
-Version 0.1.5 includes temporary `anylist_shopping.move_test_category`,
+Version 0.1.6 includes temporary `anylist_shopping.move_test_category`,
 `anylist_shopping.create_test_category`, and
 `anylist_shopping.assign_test_item_category` actions. They only accept
 administrator requests for a configured AnyList list named exactly `Test`.
@@ -40,7 +40,7 @@ action adds a named category to the selected category group.
 Other people sharing the list will see successful changes.
 
 If updating manually, back up Home Assistant, copy the entire
-`custom_components/anylist_shopping/` folder from the 0.1.5 release over the
+`custom_components/anylist_shopping/` folder from the 0.1.6 release over the
 installed integration, and restart Home Assistant.
 
 Use Developer Tools > Template to generate the current order. Replace the
@@ -99,8 +99,8 @@ acknowledgement may leave an uncertain result; check AnyList before retrying.
 
 The temporary `anylist_shopping.assign_test_item_category` action moves an
 existing item that has one explicit assignment in the selected group. It is
-restricted to administrators and the list named exactly `Test`. Its
-Home Assistant-to-AnyList behavior has not yet been verified live.
+restricted to administrators and the list named exactly `Test`. After release
+0.1.5, a Home Assistant-to-AnyList category assignment was verified live.
 
 Find the item ID and current category ID in the entity's `shopping_items`
 attribute, and the destination category and group IDs in `categories`. Replace
@@ -121,3 +121,51 @@ the server readback. It sends the entire item, not just its category. Avoid
 simultaneous edits: the refresh and write are not atomic, so concurrent item
 changes can be overwritten. There is no offline queue or automatic retry.
 After a failure, timeout, or unconfirmed readback, check AnyList before retrying.
+
+### Controlled item conflict test
+
+The temporary `prepare_test_conflict` and `submit_test_conflict` actions
+intentionally submit an item captured before an AnyList edit. **The test may
+overwrite the item's note.** Use only the disposable `Test` list and an item
+named exactly `Concurrency POC`; never use real shopping information. These
+actions are included in release 0.1.6 and have not yet been verified live.
+
+1. In AnyList, create `Concurrency POC` on `Test`, set its note to `before`,
+   and assign it to a category. Choose a different destination category in the
+   same group.
+2. Find the item ID, current and destination category IDs, and group ID in the
+   entity attributes. As an administrator, run:
+
+   ```yaml
+   action: anylist_shopping.prepare_test_conflict
+   data:
+     entity_id: todo.test
+     item_id: "replace-with-item-id"
+     group_id: "replace-with-group-id"
+     expected_category_id: "replace-with-current-category-id"
+     category_id: "replace-with-destination-category-id"
+   ```
+
+3. Record the item's note, category assignment, and `server_mod_time` in the
+   `shopping_items` attribute. The timestamp can be absent or unchanged; its
+   meaning as a revision marker has not been verified.
+4. Change only the item's note to `after` in AnyList. Wait until Home Assistant
+   shows that note and record `server_mod_time` again.
+5. Within ten minutes of preparation, run this once as the same administrator:
+
+   ```yaml
+   action: anylist_shopping.submit_test_conflict
+   data:
+     entity_id: todo.test
+   ```
+
+6. Inspect the note, category assignment, and timestamp in Home Assistant and
+   AnyList. An acknowledgement does not prove which version won: compare the
+   actual readback. A refresh may be delayed.
+
+The captured operation is in memory only, expires after ten minutes, and is
+consumed before a single submission. The test refuses to send if the note is
+not `after`, any other item field has changed, or the destination category is
+no longer valid. Another edit between this check and the write can still race.
+There is no offline queue or automatic retry; after a timeout, missing
+acknowledgement, or failed readback, check AnyList before starting a new test.

@@ -16,7 +16,7 @@ meal-plan features are deferred.
 
 ## Installation
 
-Version `0.1.5` of the integration can be installed manually. See
+Version `0.1.6` of the integration can be installed manually. See
 [integration setup](docs/INTEGRATION.md). HACS and Home Assistant Marketplace
 installation are not yet supported.
 
@@ -27,3 +27,5 @@ to-do entity. Proof-of-concept test actions support moving and creating
 categories and changing an item's category on a list named Test; see the
 integration setup for details. The card and general shopping item editing are
 not yet implemented.
+
+A controlled item-conflict test is documented in the integration setup.

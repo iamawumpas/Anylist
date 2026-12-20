@@ -34,6 +34,50 @@ move_test_category:
       selector:
         object:
 
+prepare_test_conflict:
+  name: Prepare test conflict
+  description: Capture a disposable item's category write without sending it.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+    item_id:
+      name: Disposable item ID
+      required: true
+      selector:
+        text:
+    group_id:
+      name: Category group ID
+      required: true
+      selector:
+        text:
+    expected_category_id:
+      name: Current category ID
+      required: true
+      selector:
+        text:
+    category_id:
+      name: Destination category ID
+      required: true
+      selector:
+        text:
+
+submit_test_conflict:
+  name: Submit test conflict
+  description: Send the captured stale item once; this may overwrite its note.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+
 assign_test_item_category:
   name: Assign test item category
   description: Temporarily move an item to another category on a list named Test.

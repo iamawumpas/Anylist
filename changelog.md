@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.6
+
+### Added
+
+- Add temporary administrator-only actions for a controlled stale-item write on
+  the `Test` list, using a disposable item. The test can reveal whether an
+  AnyList note edit survives a category update prepared from older item data.
+- The test may overwrite the disposable item's note, has not yet been verified
+  live, and does not provide an offline queue or automatic retry.
+- Expose the item's server modification timestamp, when available, alongside
+  its other shopping-item attributes for comparing observations.
+
+### Changed
+
+- After release 0.1.5, live testing confirmed that an item category change from
+  Home Assistant appeared in AnyList. Stale item-category and category-order
+  requests were rejected, and two test lists retained independent category
+  order during app-to-Home-Assistant tests.
+- Observed propagation in a user test was 10-20 seconds; this is not a
+  guaranteed delay. Concurrent writes and timestamp semantics remain unverified.
+
 ## 0.1.5
 
 ### Added
