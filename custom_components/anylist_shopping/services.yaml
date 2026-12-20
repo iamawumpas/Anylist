@@ -34,6 +34,39 @@ move_test_category:
       selector:
         object:
 
+assign_test_item_category:
+  name: Assign test item category
+  description: Temporarily move an item to another category on a list named Test.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+    group_id:
+      name: Category group ID
+      required: true
+      selector:
+        text:
+    item_id:
+      name: Item ID
+      required: true
+      selector:
+        text:
+    category_id:
+      name: Destination category ID
+      required: true
+      selector:
+        text:
+    expected_category_id:
+      name: Current category ID
+      description: Reject the update if the item's current assignment has changed.
+      required: true
+      selector:
+        text:
+
 create_test_category:
   name: Create test category
   description: Temporarily create a category on a list named Test.

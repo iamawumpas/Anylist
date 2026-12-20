@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.5
+
+### Added
+
+- Add the temporary administrator-only `assign_test_item_category` action to
+  move an existing item between categories on the `Test` list. It checks the
+  expected current assignment, validates the selected item and category, and
+  confirms the result through server readback.
+- Home Assistant-to-AnyList item assignment has not yet been tested live. The
+  action sends the whole item, so concurrent edits may be overwritten; it has
+  no offline queue or automatic retry.
+
+### Changed
+
+- After release 0.1.4, live testing confirmed that two custom categories created
+  from Home Assistant appeared in AnyList and retained their IDs after a Home
+  Assistant restart. An item assigned in AnyList also appeared with the expected
+  category assignment in Home Assistant.
+- After release 0.1.3, a category moved from Home Assistant was confirmed in
+  the AnyList app; moving categories in the app also updated their order in
+  Home Assistant.
+
 ## 0.1.4
 
 ### Added

@@ -1,4 +1,4 @@
-"""Temporary action for testing AnyList category ordering."""
+"""Temporary actions for testing AnyList category behavior."""
 
 import asyncio
 from copy import deepcopy
@@ -7,7 +7,7 @@ import uuid
 from aioanylist import AnyListError
 from aioanylist.services.shopping import ShoppingListsService
 from aioanylist.state import AnyListState
-from aioanylist.proto import PBListCategory
+from aioanylist.proto import PBListCategory, PBListItemCategoryAssignment
 import voluptuous as vol
 
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -18,6 +18,7 @@ from .const import CONF_LIST_ID, CONF_USER_ID, DOMAIN
 
 SERVICE_MOVE_TEST_CATEGORY = "move_test_category"
 SERVICE_CREATE_TEST_CATEGORY = "create_test_category"
+SERVICE_ASSIGN_TEST_ITEM_CATEGORY = "assign_test_item_category"
 SERVICE_SCHEMA = vol.Schema(
     {
         vol.Required("entity_id"): cv.entity_id,
@@ -32,6 +33,15 @@ CREATE_CATEGORY_SCHEMA = vol.Schema(
         vol.Required("entity_id"): cv.entity_id,
         vol.Required("group_id"): cv.string,
         vol.Required("name"): vol.All(cv.string, vol.Length(min=1)),
+    }
+)
+ASSIGN_ITEM_CATEGORY_SCHEMA = vol.Schema(
+    {
+        vol.Required("entity_id"): cv.entity_id,
+        vol.Required("group_id"): cv.string,
+        vol.Required("item_id"): cv.string,
+        vol.Required("category_id"): cv.string,
+        vol.Required("expected_category_id"): cv.string,
     }
 )
 
@@ -51,6 +61,124 @@ def _category_order(state, list_id: str, group_id: str) -> list[str]:
 def async_register_services(hass: HomeAssistant) -> None:
     """Register the explicitly invoked, administrator-only test actions."""
     lock = asyncio.Lock()
+
+    async def assign_test_item_category(call: ServiceCall) -> None:
+        user_id = call.context.user_id
+        user = await hass.auth.async_get_user(user_id) if user_id else None
+        if user is None or not user.is_admin:
+            raise HomeAssistantError("Only an administrator can run the category test")
+
+        async with lock:
+            entity = er.async_get(hass).async_get(call.data["entity_id"])
+            if entity is None or entity.platform != DOMAIN or not entity.config_entry_id:
+                raise HomeAssistantError("Select an Anylist Shopping entity")
+            entry = hass.config_entries.async_get_entry(entity.config_entry_id)
+            runtime = hass.data.get(DOMAIN, {}).get(entity.config_entry_id)
+            if entry is None or runtime is None:
+                raise HomeAssistantError("The selected integration is not loaded")
+            coordinator, client = runtime
+            list_id = entry.data[CONF_LIST_ID]
+
+            await coordinator.async_refresh()
+            if not coordinator.last_update_success:
+                raise HomeAssistantError("Unable to refresh AnyList; no write was sent")
+            state = coordinator.data
+            shopping_list = state.shopping_lists.get(list_id)
+            if shopping_list is None or str(shopping_list.name) != "Test":
+                raise HomeAssistantError("This test action only works on a list named Test")
+
+            group_id = call.data["group_id"]
+            group = state.list_category_groups.get(list_id, {}).get(group_id)
+            if group is None or str(group.listId) != list_id:
+                raise HomeAssistantError("The category group is not part of this list")
+            category_id = call.data["category_id"]
+            category = state.list_categories.get(list_id, {}).get(category_id)
+            if category is None or str(category.categoryGroupId) != group_id:
+                raise HomeAssistantError("The category is not part of this group")
+            item_id = call.data["item_id"]
+            items = [item for item in shopping_list.items if str(item.identifier) == item_id]
+            if len(items) != 1:
+                raise HomeAssistantError("The item is not uniquely present in this list")
+            assignments = [
+                assignment
+                for assignment in items[0].categoryAssignments
+                if str(assignment.categoryGroupId) == group_id
+            ]
+            if len(assignments) != 1 or str(assignments[0].categoryId) != call.data[
+                "expected_category_id"
+            ]:
+                raise HomeAssistantError("Item category changed; refresh it and try again")
+            if str(assignments[0].categoryId) == category_id:
+                raise HomeAssistantError("The item is already assigned to that category")
+
+            test_state = AnyListState(user_id=entry.data[CONF_USER_ID])
+            test_state.shopping_lists[list_id] = deepcopy(shopping_list)
+            test_state.list_categories[list_id] = deepcopy(state.list_categories[list_id])
+            test_state.list_category_groups[list_id] = {group_id: deepcopy(group)}
+            service = ShoppingListsService(
+                client.transport, test_state, user_id=entry.data[CONF_USER_ID]
+            )
+            assignment = PBListItemCategoryAssignment(
+                categoryGroupId=group_id, categoryId=category_id
+            )
+            # Check the locally prepared item before sending the whole item.
+            await service.assign_category(list_id, item_id, assignment, flush=False)
+            updated_item = test_state.get_item(list_id, item_id)
+            if updated_item is None:
+                raise HomeAssistantError(
+                    "Item disappeared from the test operation; no write was sent"
+                )
+            updated_assignments = [
+                value
+                for value in updated_item.categoryAssignments
+                if str(value.categoryGroupId) == group_id
+            ]
+            if len(updated_assignments) != 1 or str(
+                updated_assignments[0].categoryId
+            ) != category_id:
+                raise HomeAssistantError(
+                    "Item assignment could not be updated safely; no write was sent"
+                )
+            try:
+                await service.legacy_queue.flush()
+            except (AnyListError, TimeoutError) as err:
+                await coordinator.async_refresh()
+                raise HomeAssistantError(
+                    "Item category write failed or timed out; check AnyList before retrying"
+                ) from err
+            if service.legacy_queue.pending_count:
+                await coordinator.async_refresh()
+                raise HomeAssistantError(
+                    "Item category write was not acknowledged; check AnyList before retrying"
+                )
+
+            await coordinator.async_refresh()
+            if not coordinator.last_update_success:
+                raise HomeAssistantError(
+                    "Item category write was sent but readback failed; check AnyList"
+                )
+            refreshed_list = coordinator.data.shopping_lists.get(list_id)
+            refreshed_items = (
+                [item for item in refreshed_list.items if str(item.identifier) == item_id]
+                if refreshed_list is not None
+                else []
+            )
+            refreshed_assignments = (
+                [
+                    value
+                    for value in refreshed_items[0].categoryAssignments
+                    if str(value.categoryGroupId) == group_id
+                ]
+                if len(refreshed_items) == 1
+                else []
+            )
+            if len(refreshed_assignments) != 1 or str(
+                refreshed_assignments[0].categoryId
+            ) != category_id:
+                raise HomeAssistantError(
+                    "Item category write was sent but readback did not confirm it; "
+                    "check AnyList"
+                )
 
     async def create_test_category(call: ServiceCall) -> None:
         user_id = call.context.user_id
@@ -219,6 +347,12 @@ def async_register_services(hass: HomeAssistant) -> None:
                     "Category write was sent but readback did not confirm it; check AnyList"
                 )
 
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ASSIGN_TEST_ITEM_CATEGORY,
+        assign_test_item_category,
+        schema=ASSIGN_ITEM_CATEGORY_SCHEMA,
+    )
     hass.services.async_register(
         DOMAIN,
         SERVICE_CREATE_TEST_CATEGORY,
