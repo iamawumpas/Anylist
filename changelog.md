@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.4
+
+### Added
+
+- Add a temporary administrator-only `create_test_category` action for a list
+  named `Test`, allowing custom category creation to be tested before the card
+  is implemented.
+- The action refreshes category data, rejects duplicate names and invalid
+  category groups, creates one category using the category POC operation, and
+  verifies it through a server readback.
+- Live custom-category creation and application propagation have not yet been
+  verified against an AnyList account. The action does not support offline
+  writes or automatic retry.
+
 ## 0.1.3
 
 ### Added

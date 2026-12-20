@@ -33,3 +33,25 @@ move_test_category:
       required: true
       selector:
         object:
+
+create_test_category:
+  name: Create test category
+  description: Temporarily create a category on a list named Test.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+    group_id:
+      name: Category group ID
+      required: true
+      selector:
+        text:
+    name:
+      name: Category name
+      required: true
+      selector:
+        text:

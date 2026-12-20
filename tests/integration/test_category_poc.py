@@ -76,6 +76,17 @@ def setup_action(action_module, monkeypatch):
 
     async def post_proto(endpoint, *, fields, response_type):
         operation = fields["operations"].operations[0]
+        if hasattr(operation.updatedCategory, "identifier") and str(
+            operation.updatedCategory.identifier
+        ):
+            category = operation.updatedCategory
+            server_state.list_categories[list_id][str(category.identifier)] = deepcopy(
+                category
+            )
+            sent.append((endpoint, str(category.name)))
+            return PB.PBEditOperationResponse(
+                processedOperations=[operation.metadata.operationId]
+            )
         ordered = [item.identifier for item in operation.updatedCategoryGroup.categories]
         sent.append((endpoint, list(ordered)))
         for index, category_id in enumerate(ordered):
@@ -108,9 +119,25 @@ def setup_action(action_module, monkeypatch):
             "expected_order": ["a", "b", "c"],
         },
     )
+    create_registration = next(
+        registration
+        for registration in hass.services.async_register.call_args_list
+        if registration.args[1] == "create_test_category"
+    )
+    create_handler = create_registration.args[2]
+    create_call = SimpleNamespace(
+        context=SimpleNamespace(user_id="admin"),
+        data={
+            "entity_id": "todo.test",
+            "group_id": group_id,
+            "name": "Frozen",
+        },
+    )
     return SimpleNamespace(
         handler=handler,
         call=call,
+        create_handler=create_handler,
+        create_call=create_call,
         hass=hass,
         coordinator=coordinator,
         transport=transport,
@@ -197,3 +224,61 @@ async def test_failed_initial_refresh_prevents_write(setup_action, action_module
     with pytest.raises(action_module.HomeAssistantError, match="no write was sent"):
         await test.handler(test.call)
     test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_creates_category_and_confirms_server_readback(setup_action, action_module):
+    test = setup_action
+
+    await test.create_handler(test.create_call)
+
+    assert len(test.sent) == 1
+    assert test.sent[0][0] == "/data/shopping-lists/update-v2"
+    assert test.sent[0][1] == "Frozen"
+    created = next(
+        category
+        for category in test.server_state.list_categories["list-1"].values()
+        if str(category.name) == "Frozen"
+    )
+    assert str(created.categoryGroupId) == "group-1"
+    assert created.sortIndex == 3
+    assert test.coordinator.async_refresh.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["non_admin", "wrong_list", "duplicate", "invalid_group"])
+async def test_create_rejects_unsafe_requests_before_write(
+    setup_action, action_module, reason
+):
+    test = setup_action
+    if reason == "non_admin":
+        test.hass.auth.async_get_user.return_value.is_admin = False
+    elif reason == "wrong_list":
+        test.server_state.shopping_lists["list-1"].name = "Groceries"
+    elif reason == "duplicate":
+        test.server_state.list_categories["list-1"]["a"].name = "Frozen"
+    else:
+        test.create_call.data["group_id"] = "other"
+
+    with pytest.raises(action_module.HomeAssistantError):
+        await test.create_handler(test.create_call)
+    test.transport.post_proto.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_ack", [False, True])
+async def test_create_uncertain_write_is_reported_without_retry(
+    setup_action, action_module, missing_ack
+):
+    test = setup_action
+    if missing_ack:
+        async def unconfirmed(*args, **kwargs):
+            return PB.PBEditOperationResponse()
+
+        test.transport.post_proto.side_effect = unconfirmed
+    else:
+        test.transport.post_proto.side_effect = TransportError("network failed")
+
+    with pytest.raises(action_module.HomeAssistantError, match="check AnyList"):
+        await test.create_handler(test.create_call)
+    assert test.transport.post_proto.await_count == 1

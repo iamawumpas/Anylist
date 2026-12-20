@@ -4,10 +4,10 @@ The custom integration scaffold is in `custom_components/anylist_shopping/`.
 
 ## Manual setup
 
-To install version 0.1.3 manually:
+To install version 0.1.4 manually:
 
 1. Back up Home Assistant before changing your production installation.
-2. Download the 0.1.3 source archive from the GitHub release. Copy
+2. Download the 0.1.4 source archive from the GitHub release. Copy
    `custom_components/anylist_shopping/` from the archive into Home Assistant's
    `config/custom_components/anylist_shopping/`.
 3. Restart Home Assistant and add **Anylist Shopping** under **Settings >
@@ -31,13 +31,15 @@ Creating lists, changing items, and offline writes are not yet implemented.
 
 ## Category-order proof of concept
 
-Version 0.1.3 includes the temporary `anylist_shopping.move_test_category`
-action. It only accepts an administrator request for a configured AnyList
-list named exactly `Test`. It moves one category within its category group.
-Other people sharing the list will see a successful change.
+Version 0.1.4 includes temporary `anylist_shopping.move_test_category` and
+`anylist_shopping.create_test_category` actions. They only accept
+administrator requests for a configured AnyList list named exactly `Test`.
+The move action changes one category within its category group. The create
+action adds a named category to the selected category group.
+Other people sharing the list will see successful changes.
 
 If updating manually, back up Home Assistant, copy the entire
-`custom_components/anylist_shopping/` folder from the 0.1.3 release over the
+`custom_components/anylist_shopping/` folder from the 0.1.4 release over the
 installed integration, and restart Home Assistant.
 
 Use Developer Tools > Template to generate the current order. Replace the
@@ -74,3 +76,19 @@ provide an atomic compare-and-swap here, so a change between the check and write
 can still be overwritten. No offline queue or automatic retry is provided.
 After a failure or timeout, the result may be uncertain: check the app before
 retrying. A successful action still needs visual confirmation in the app.
+
+To test custom category creation, use Developer Tools > Actions with a category
+group ID and a name:
+
+```yaml
+action: anylist_shopping.create_test_category
+data:
+  entity_id: todo.test
+  group_id: "replace-with-group-id"
+  name: "Frozen"
+```
+
+The action refreshes AnyList first, rejects blank or duplicate names and invalid
+groups, then checks the server readback for the generated category ID. Creation
+is not yet live-verified and may report uncertainty after a timeout or missing
+acknowledgement. Check AnyList before retrying.
