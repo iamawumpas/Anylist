@@ -15,6 +15,36 @@ discard_pending_edit:
       selector:
         text:
 
+update_item_fields:
+  name: Update shopping item fields
+  description: Queue quantity, package size, category or store changes for an item.
+  target:
+    entity:
+      integration: anylist_shopping
+      domain: todo
+  fields:
+    item_id:
+      name: Item ID
+      required: true
+      selector:
+        text:
+    quantity:
+      name: Quantity
+      selector:
+        object:
+    package_size:
+      name: Package size
+      selector:
+        object:
+    category_id:
+      name: Category ID
+      selector:
+        text:
+    store_ids:
+      name: Store IDs
+      selector:
+        object:
+
 pause_test_sync:
   name: Pause sync for testing
   description: Temporarily simulate an AnyList outage for this list for up to ten minutes.

@@ -9,8 +9,9 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from aioanylist import AuthenticationError, AuthTokens
-from aioanylist.proto import ListItem, PBListCategory, ShoppingList
+from aioanylist.proto import ListItem, PBListCategory, PBStore, ShoppingList
 import pytest
+import voluptuous as vol
 
 
 @pytest.fixture
@@ -25,6 +26,7 @@ def entity_module(monkeypatch):
         "homeassistant.core",
         "homeassistant.exceptions",
         "homeassistant.helpers",
+        "homeassistant.helpers.config_validation",
         "homeassistant.helpers.entity_platform",
         "homeassistant.helpers.update_coordinator",
         "readonly_test",
@@ -71,6 +73,8 @@ def entity_module(monkeypatch):
         "HomeAssistantError", (Exception,), {}
     )
     modules["homeassistant.helpers.entity_platform"].AddEntitiesCallback = object
+    modules["homeassistant.helpers.config_validation"].string = str
+    modules["homeassistant.helpers.config_validation"].ensure_list = lambda value: value
     modules["homeassistant.helpers.update_coordinator"].CoordinatorEntity = CoordinatorEntity
     modules["readonly_test.const"].CONF_LIST_ID = "list_id"
     modules["readonly_test.const"].CONF_USER_ID = "user_id"
@@ -97,6 +101,7 @@ def test_list_exposes_items_and_category_metadata(entity_module):
     state = SimpleNamespace(
         shopping_lists={"list-1": shopping_list},
         list_categories={"list-1": {"cat-1": category}},
+        list_stores={},
     )
     coordinator = SimpleNamespace(data=state, last_update_success=True)
     entry = SimpleNamespace(
@@ -118,8 +123,57 @@ def test_list_exposes_items_and_category_metadata(entity_module):
     assert entity.extra_state_attributes["pending_edit_count"] == 0
 
 
+@pytest.mark.asyncio
+async def test_item_fields_action_registers_and_normalizes_inputs(entity_module):
+    platform = SimpleNamespace(async_register_entity_service=Mock())
+    entity_module.entity_platform.async_get_current_platform = lambda: platform
+    pending = SimpleNamespace()
+    hass = SimpleNamespace(data={"anylist_shopping": {"entry-1": (object(), object(), pending)}})
+    entry = SimpleNamespace(data={"list_id": "list-1", "user_id": "user-1"}, title="Test", entry_id="entry-1")
+    await entity_module.async_setup_entry(hass, entry, Mock())
+    name, schema, method = platform.async_register_entity_service.call_args.args
+    assert (name, method) == ("update_item_fields", "async_update_item_fields")
+    data = vol.Schema(schema)({"item_id": "item-1", "quantity": {"amount": "2"}})
+    assert data["quantity"] == {"amount": "2", "unit": "", "rawQuantity": ""}
+
+
+@pytest.mark.asyncio
+async def test_item_fields_are_queued_and_invalid_ids_rejected(entity_module):
+    shopping_list = ShoppingList(identifier="list-1", name="Groceries")
+    shopping_list.items.append(ListItem(identifier="item-1", name="Milk"))
+    state = SimpleNamespace(
+        shopping_lists={"list-1": shopping_list},
+        list_categories={
+            "list-1": {"cat-1": PBListCategory(identifier="cat-1", categoryGroupId="group-1")}
+        },
+        list_stores={"list-1": {"store-1": PBStore(identifier="store-1", name="Shop")}},
+    )
+    pending = SimpleNamespace(operations=[], async_enqueue=AsyncMock(), test_paused=False)
+    entity = entity_module.AnylistShoppingList(
+        SimpleNamespace(data=state),
+        SimpleNamespace(data={"list_id": "list-1", "user_id": "user-1"}, title="Test", entry_id="1"),
+        pending,
+    )
+    quantity = {"amount": "2", "unit": "", "rawQuantity": ""}
+    await entity.async_update_item_fields(
+        "item-1", quantity=quantity, category_id="cat-1", store_ids=["store-1"]
+    )
+    kind, item_id, values, baseline = pending.async_enqueue.await_args.args[0][0]
+    assert (kind, item_id) == ("update", "item-1")
+    assert values == {
+        "quantity": quantity,
+        "category_assignment": {"categoryGroupId": "group-1", "categoryId": "cat-1"},
+        "store_ids": ["store-1"],
+    }
+    assert baseline["wire"]
+    with pytest.raises(entity_module.HomeAssistantError, match="Category"):
+        await entity.async_update_item_fields("item-1", category_id="wrong")
+    with pytest.raises(entity_module.HomeAssistantError, match="Stores"):
+        await entity.async_update_item_fields("item-1", store_ids=["wrong"])
+
+
 def test_missing_list_is_unavailable_but_cached_list_remains_available_offline(entity_module):
-    state = SimpleNamespace(shopping_lists={}, list_categories={})
+    state = SimpleNamespace(shopping_lists={}, list_categories={}, list_stores={})
     coordinator = SimpleNamespace(data=state, last_update_success=True)
     entry = SimpleNamespace(
         data={"list_id": "list-1", "user_id": "user-1"}, title="Old", entry_id="entry-1"
@@ -166,7 +220,7 @@ async def test_todo_edits_are_queued_and_ha_content_takes_priority(entity_module
     shopping_list = ShoppingList(identifier="list-1", name="Groceries")
     shopping_list.items.append(item)
     state = SimpleNamespace(
-        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}
+        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}, list_stores={}
     )
     coordinator = SimpleNamespace(data=state, last_update_success=False)
     entry = SimpleNamespace(
@@ -202,7 +256,7 @@ async def test_invalid_todo_edits_are_rejected_without_queueing(entity_module):
     shopping_list = ShoppingList(identifier="list-1", name="Groceries")
     shopping_list.items.append(item)
     state = SimpleNamespace(
-        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}
+        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}, list_stores={}
     )
     coordinator = SimpleNamespace(data=state, last_update_success=True)
     entry = SimpleNamespace(
@@ -271,7 +325,7 @@ async def test_pending_delete_yields_when_item_is_purchased(entity_module):
     shopping_list = ShoppingList(identifier="list-1", name="Groceries")
     shopping_list.items.append(ListItem(identifier="item-1", name="Milk"))
     state = SimpleNamespace(
-        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}
+        shopping_lists={"list-1": shopping_list}, list_categories={"list-1": {}}, list_stores={}
     )
     coordinator = SimpleNamespace(data=state, last_update_success=True)
     entry = SimpleNamespace(

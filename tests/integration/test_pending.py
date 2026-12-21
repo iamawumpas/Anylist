@@ -9,7 +9,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 from aioanylist import TransportError
-from aioanylist.proto import ListItem, PB, PBListCategory, ShoppingList
+from aioanylist.proto import ListItem, PB, PBListCategory, PBStore, ShoppingList
 from aioanylist.state import AnyListState
 import pytest
 
@@ -77,6 +77,7 @@ def make_state():
     state.list_categories["list-1"] = {
         "cat-1": PBListCategory(identifier="cat-1", name="Dairy", categoryGroupId="group-1")
     }
+    state.list_stores["list-1"] = {"store-1": PBStore(identifier="store-1", name="Shop")}
     return state
 
 
@@ -411,6 +412,16 @@ class ReplayClient:
                 item.details = operation.updatedValue
             elif handler == "set-list-item-checked":
                 item.checked = operation.updatedValue == "y"
+            elif handler == "set-list-item-quantity-v2":
+                item.quantityPb.CopyFrom(operation.listItem.quantityPb)
+            elif handler == "set-list-item-package-size":
+                item.packageSizePb.CopyFrom(operation.listItem.packageSizePb)
+            elif handler == "update-list-item-category-assignment":
+                item.CopyFrom(operation.listItem)
+            elif handler == "add-list-item-store-id":
+                item.storeIds.append(operation.updatedValue)
+            elif handler == "remove-list-item-store-id":
+                item.storeIds.remove(operation.updatedValue)
             else:
                 raise AssertionError(handler)
             response.processedOperations.append(operation.metadata.operationId)
@@ -438,6 +449,84 @@ async def test_replay_create_and_dependent_update(replay_module, pending_module)
     await restored.async_load()
     assert restored.operations == []
     assert restored.snapshot().shopping_lists["list-1"].items[-1].name == "Bread"
+
+
+@pytest.mark.asyncio
+async def test_item_fields_survive_restart_and_replay(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    item = client.state.shopping_lists["list-1"].items[0]
+    item.storeIds.append("old-store")
+    client.server.shopping_lists["list-1"].items[0].CopyFrom(item)
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": False,
+        "wire": item.SerializeToString(deterministic=True).hex(),
+    }
+    values = {
+        "quantity": {"amount": "2", "unit": "", "rawQuantity": ""},
+        "package_size": {"size": "500", "unit": "ml", "packageType": "", "rawPackageSize": ""},
+        "category_assignment": {"categoryGroupId": "group-1", "categoryId": "cat-1"},
+        "store_ids": ["store-1"],
+    }
+    await pending.async_save_snapshot(client.state)
+    await pending.async_enqueue([("update", "item-1", values, baseline)])
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.snapshot().list_stores["list-1"]["store-1"].name == "Shop"
+    assert await replay_module.async_replay(client, restored) == (4, 0)
+    item = client.server.shopping_lists["list-1"].items[0]
+    assert item.quantityPb.amount == "2"
+    assert item.packageSizePb.size == "500"
+    assert item.categoryAssignments[0].categoryId == "cat-1"
+    assert list(item.storeIds) == ["store-1"]
+    assert restored.operations == []
+
+
+@pytest.mark.asyncio
+async def test_item_field_update_after_queued_creation(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue([
+        ("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None),
+        ("update", "local-1", {"store_ids": ["store-1"]}, None),
+    ])
+    assert await replay_module.async_replay(client, pending) == (2, 0)
+    assert list(client.server.shopping_lists["list-1"].items[-1].storeIds) == ["store-1"]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_store_change_is_not_sent_again(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    item = client.state.shopping_lists["list-1"].items[0]
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": False,
+        "wire": item.SerializeToString(deterministic=True).hex(),
+    }
+    await pending.async_enqueue([("update", "item-1", {"store_ids": ["store-1"]}, baseline)])
+    client.fail_after_write = True
+    with pytest.raises(TransportError):
+        await replay_module.async_replay(client, pending)
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert client.calls == ["add-list-item-store-id"]
+
+
+@pytest.mark.asyncio
+async def test_item_field_update_restores_deleted_item(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    item = client.state.shopping_lists["list-1"].items[0]
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": False,
+        "wire": item.SerializeToString(deterministic=True).hex(),
+    }
+    value = {"size": "500", "unit": "ml", "packageType": "", "rawPackageSize": ""}
+    await pending.async_enqueue([("update", "item-1", {"package_size": value}, baseline)])
+    del client.server.shopping_lists["list-1"].items[0]
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert client.server.shopping_lists["list-1"].items[0].packageSizePb.size == "500"
 
 
 @pytest.mark.asyncio

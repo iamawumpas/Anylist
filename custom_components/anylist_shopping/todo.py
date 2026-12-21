@@ -8,7 +8,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+import voluptuous as vol
 
 from .const import CONF_LIST_ID, CONF_USER_ID, DOMAIN
 
@@ -19,6 +21,27 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Expose the selected list."""
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        "update_item_fields",
+        {
+            vol.Required("item_id"): cv.string,
+            vol.Optional("quantity"): {
+                vol.Optional("amount", default=""): cv.string,
+                vol.Optional("unit", default=""): cv.string,
+                vol.Optional("rawQuantity", default=""): cv.string,
+            },
+            vol.Optional("package_size"): {
+                vol.Optional("size", default=""): cv.string,
+                vol.Optional("unit", default=""): cv.string,
+                vol.Optional("packageType", default=""): cv.string,
+                vol.Optional("rawPackageSize", default=""): cv.string,
+            },
+            vol.Optional("category_id"): cv.string,
+            vol.Optional("store_ids"): vol.All(cv.ensure_list, [cv.string]),
+        },
+        "async_update_item_fields",
+    )
     coordinator, _, pending = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([AnylistShoppingList(coordinator, entry, pending)])
 
@@ -32,7 +55,47 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
         | TodoListEntityFeature.DELETE_TODO_ITEM
         | TodoListEntityFeature.SET_DESCRIPTION_ON_ITEM
     )
-    _unrecorded_attributes = frozenset({"shopping_items", "categories", "pending_edits"})
+
+    _unrecorded_attributes = frozenset({"shopping_items", "categories", "pending_edits", "stores"})
+
+    async def async_update_item_fields(
+        self, item_id: str, quantity: dict[str, str] | None = None,
+        package_size: dict[str, str] | None = None, category_id: str | None = None,
+        store_ids: list[str] | None = None,
+    ) -> None:
+        items, conflicts = self._project_items()
+        if not item_id or items is None or item_id not in items or item_id in conflicts:
+            raise HomeAssistantError("Item is missing or has a pending conflict")
+        values = {}
+        if quantity is not None:
+            values["quantity"] = quantity
+        if package_size is not None:
+            values["package_size"] = package_size
+        state = self.coordinator.data
+        if category_id is not None:
+            category = state.list_categories.get(self._list_id, {}).get(category_id)
+            if category is None or not category.categoryGroupId:
+                raise HomeAssistantError("Category is not available for this shopping list")
+            values["category_assignment"] = {
+                "categoryGroupId": str(category.categoryGroupId),
+                "categoryId": category_id,
+            }
+        if store_ids is not None:
+            stores = state.list_stores.get(self._list_id, {})
+            if len(store_ids) != len(set(store_ids)) or any(
+                not store_id or store_id not in stores for store_id in store_ids
+            ):
+                raise HomeAssistantError("Stores must be distinct and belong to this list")
+            values["store_ids"] = store_ids
+        if not values:
+            raise HomeAssistantError("No item fields were supplied")
+        server = self._server_items()
+        baseline = server.get(item_id) if server is not None else None
+        if baseline is not None:
+            shopping_list = state.shopping_lists[self._list_id]
+            source = next(item for item in shopping_list.items if str(item.identifier) == item_id)
+            baseline = {**baseline, "wire": source.SerializeToString(deterministic=True).hex()}
+        await self._pending.async_enqueue([("update", item_id, values, baseline)])
 
     def __init__(self, coordinator, entry: ConfigEntry, pending) -> None:
         super().__init__(coordinator)
@@ -273,6 +336,10 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
                     }
                     for category in categories.values()
                 ],
+                "stores": [
+                    {"id": str(store.identifier), "name": str(store.name)}
+                    for store in state.list_stores.get(self._list_id, {}).values()
+                ],
                 "shopping_items": [
                     {
                         "id": str(item.identifier),
@@ -285,6 +352,11 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
                         "quantity": str(item.quantityPb.rawQuantity),
                         "quantity_amount": str(item.quantityPb.amount),
                         "quantity_unit": str(item.quantityPb.unit),
+                        "package_size": {
+                            key: str(getattr(item.packageSizePb, key))
+                            for key in ("size", "unit", "packageType", "rawPackageSize")
+                        },
+                        "store_ids": list(item.storeIds),
                         "category": str(item.category),
                         "category_assignments": [
                             {

@@ -2,7 +2,9 @@
 
 from copy import deepcopy
 
-from aioanylist.proto import ListItem
+from aioanylist.proto import (
+    ListItem, PBItemPackageSize, PBItemQuantity, PBListItemCategoryAssignment,
+)
 from aioanylist.services.shopping import ShoppingListsService
 from homeassistant.exceptions import HomeAssistantError
 
@@ -32,8 +34,56 @@ def _matches(operation, item):
         "summary": str(item.name),
         "description": str(item.details),
         "checked": bool(item.checked),
+        "quantity": {
+            key: str(getattr(item.quantityPb, key)) for key in ("amount", "unit", "rawQuantity")
+        },
+        "package_size": {
+            key: str(getattr(item.packageSizePb, key))
+            for key in ("size", "unit", "packageType", "rawPackageSize")
+        },
+        "store_ids": set(item.storeIds),
     }
-    return all(fields[key] == value for key, value in operation["values"].items())
+    for key, value in operation["values"].items():
+        if key == "category_assignment":
+            if not any(
+                assignment.categoryGroupId == value["categoryGroupId"]
+                and assignment.categoryId == value["categoryId"]
+                for assignment in item.categoryAssignments
+            ):
+                return False
+        elif key == "store_ids":
+            if fields[key] != set(value):
+                return False
+        elif fields[key] != value:
+            return False
+    return True
+
+
+async def _submit_field(service, list_id, item_id, field, value):
+    if field == "summary":
+        await service.rename_item(list_id, item_id, value, flush=False)
+    elif field == "description":
+        await service.set_details(list_id, item_id, value, flush=False)
+    elif field == "checked":
+        await service.set_checked(list_id, item_id, value, flush=False)
+    elif field == "quantity":
+        await service.set_quantity(list_id, item_id, PBItemQuantity(**value), flush=False)
+    elif field == "package_size":
+        await service.set_package_size(list_id, item_id, PBItemPackageSize(**value), flush=False)
+    elif field == "category_assignment":
+        await service.assign_category(
+            list_id, item_id, PBListItemCategoryAssignment(**value), flush=False
+        )
+    elif field == "store_ids":
+        item = _item(service.state, list_id, item_id)
+        if item is None:
+            raise HomeAssistantError("The AnyList shopping item is unavailable")
+        for store_id in set(item.storeIds) - set(value):
+            await service.remove_store(list_id, item_id, store_id, flush=False)
+        for store_id in set(value) - set(item.storeIds):
+            await service.add_store(list_id, item_id, store_id, flush=False)
+    else:
+        raise HomeAssistantError("Unsupported shopping item field")
 
 
 async def _submit(client, pending, operation):
@@ -70,17 +120,16 @@ async def _submit(client, pending, operation):
             raise HomeAssistantError("Cannot restore an item without its original data")
         restored = ListItem()
         restored.ParseFromString(bytes.fromhex(baseline["wire"]))
-        for field, value in values.items():
+        field, value = next(iter(values.items()))
+        if field in ("summary", "description", "checked"):
             setattr(restored, {"summary": "name", "description": "details"}.get(field, field), value)
-        await service.add_prepared_item(list_id, restored, flush=False)
+            await service.add_prepared_item(list_id, restored, flush=False)
+        else:
+            await service.add_prepared_item(list_id, restored, flush=False)
+            await _submit_field(service, list_id, item_id, field, value)
     else:
         field, value = next(iter(values.items()))
-        if field == "summary":
-            await service.rename_item(list_id, item_id, value, flush=False)
-        elif field == "description":
-            await service.set_details(list_id, item_id, value, flush=False)
-        else:
-            await service.set_checked(list_id, item_id, value, flush=False)
+        await _submit_field(service, list_id, item_id, field, value)
     acknowledgement = await service.legacy_queue.flush()
     if acknowledgement is None or service.legacy_queue.pending_count:
         raise HomeAssistantError("AnyList did not acknowledge the edit")

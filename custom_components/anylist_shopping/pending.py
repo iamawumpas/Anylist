@@ -7,7 +7,7 @@ from time import time
 from typing import Any
 from uuid import uuid4
 
-from aioanylist.proto import PBListCategory, ShoppingList
+from aioanylist.proto import PBListCategory, PBStore, ShoppingList
 from aioanylist.state import AnyListState
 from google.protobuf.json_format import MessageToDict, ParseDict
 from homeassistant.exceptions import HomeAssistantError
@@ -29,6 +29,22 @@ _ITEM_VALUES = vol.Schema(
         vol.Optional("summary"): vol.All(str, vol.Length(min=1)),
         vol.Optional("description"): str,
         vol.Optional("checked"): bool,
+        vol.Optional("quantity"): {
+            vol.Required("amount"): str,
+            vol.Required("unit"): str,
+            vol.Required("rawQuantity"): str,
+        },
+        vol.Optional("package_size"): {
+            vol.Required("size"): str,
+            vol.Required("unit"): str,
+            vol.Required("packageType"): str,
+            vol.Required("rawPackageSize"): str,
+        },
+        vol.Optional("category_assignment"): {
+            vol.Required("categoryGroupId"): vol.All(str, vol.Length(min=1)),
+            vol.Required("categoryId"): vol.All(str, vol.Length(min=1)),
+        },
+        vol.Optional("store_ids"): [vol.All(str, vol.Length(min=1))],
     }
 )
 
@@ -103,6 +119,7 @@ _STORAGE_SCHEMA = vol.Schema(
             {
                 vol.Required("list"): dict,
                 vol.Required("categories"): [dict],
+                vol.Optional("stores", default=[]): [dict],
             },
         ),
         vol.Required("operations"): vol.All([_OPERATION_SCHEMA], _validate_operations),
@@ -165,6 +182,8 @@ class PendingEdits:
         state.list_categories[self.list_id] = {
             str(category.identifier): category for category in categories
         }
+        stores = [ParseDict(data, PBStore()) for data in snapshot["stores"]]
+        state.list_stores[self.list_id] = {str(store.identifier): store for store in stores}
         return state
 
     async def async_save_snapshot(self, state: AnyListState) -> None:
@@ -184,6 +203,10 @@ class PendingEdits:
                 "categories": [
                     MessageToDict(category, preserving_proto_field_name=True)
                     for category in state.list_categories.get(self.list_id, {}).values()
+                ],
+                "stores": [
+                    MessageToDict(store, preserving_proto_field_name=True)
+                    for store in state.list_stores.get(self.list_id, {}).values()
                 ],
             }
         return snapshot

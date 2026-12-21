@@ -60,9 +60,44 @@ entity can start offline after at least one successful connection. While
 disconnected, the cached list may be stale. Authentication failures still
 require reauthentication. If a storage write cannot be verified, further
 edits are blocked; reload the integration to recover its saved state.
-Creating lists, item quantities and category changes
-are not supported by these to-do actions. Removing the integration entry deletes
-its cached list and held edits.
+Creating lists, item quantities and category changes are not supported by
+standard to-do actions. Removing the integration entry deletes its cached list
+and held edits.
+
+### Additional item fields
+
+The `anylist_shopping.update_item_fields` action queues item quantity,
+package size, category assignment and store assignments. Use an item ID from
+`shopping_items` (or from a newly created to-do item), a category ID from
+`categories`, and store IDs from `stores` on the selected entity:
+
+```yaml
+action: anylist_shopping.update_item_fields
+target:
+  entity_id: todo.test
+data:
+  item_id: replace-with-item-id
+  quantity:
+    amount: "2"
+    unit: ""
+    rawQuantity: ""
+  package_size:
+    size: "500"
+    unit: ml
+    packageType: ""
+    rawPackageSize: ""
+  category_id: replace-with-category-id
+  store_ids:
+    - replace-with-store-id
+```
+
+Supply only the fields to change. Missing components of a supplied quantity
+or package size default to empty strings; sending an empty object clears that
+field. `store_ids` replaces the item's store assignments; an empty list removes
+them all. Categories and stores must already exist for the selected list.
+The existing `shopping_items` attribute shows server state, so queued field
+changes are visible in `pending_edits` until synchronization succeeds.
+Category assignment sends a complete item, so simultaneous changes can race.
 
 ## Temporary offline test mode
 

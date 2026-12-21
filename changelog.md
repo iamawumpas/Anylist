@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3
+
+### Added
+
+- Queue item quantity, package size, category and store assignment changes,
+  including while disconnected.
+
+### Changed
+
+- After release 0.2.2, live checks confirmed that queued edits survived a
+  restart and synchronized after manual resume and after automatic pause expiry.
+- The new item-field action passed automated checks before this release but has
+  not yet been tested against the live AnyList service. Category assignment
+  sends a complete item, so simultaneous changes can race.
+
 ## 0.2.2
 
 ### Added
