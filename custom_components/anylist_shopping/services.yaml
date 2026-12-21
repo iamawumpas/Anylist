@@ -14,3 +14,27 @@ discard_pending_edit:
       required: true
       selector:
         text:
+
+pause_test_sync:
+  name: Pause sync for testing
+  description: Temporarily simulate an AnyList outage for this list for up to ten minutes.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo
+
+resume_test_sync:
+  name: Resume sync after testing
+  description: End the test pause and resume synchronization for this list.
+  fields:
+    entity_id:
+      name: Shopping list entity
+      required: true
+      selector:
+        entity:
+          integration: anylist_shopping
+          domain: todo

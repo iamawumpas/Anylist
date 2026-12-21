@@ -102,7 +102,7 @@ def test_list_exposes_items_and_category_metadata(entity_module):
     entry = SimpleNamespace(
         data={"list_id": "list-1", "user_id": "user-1"}, title="Old", entry_id="entry-1"
     )
-    pending = SimpleNamespace(operations=[], status=lambda operation: "held")
+    pending = SimpleNamespace(operations=[], status=lambda operation: "held", test_paused=False)
     entity = entity_module.AnylistShoppingList(coordinator, entry, pending)
 
     assert entity.available
@@ -124,7 +124,7 @@ def test_missing_list_is_unavailable_but_cached_list_remains_available_offline(e
     entry = SimpleNamespace(
         data={"list_id": "list-1", "user_id": "user-1"}, title="Old", entry_id="entry-1"
     )
-    pending = SimpleNamespace(operations=[], status=lambda operation: "held")
+    pending = SimpleNamespace(operations=[], status=lambda operation: "held", test_paused=False)
     entity = entity_module.AnylistShoppingList(coordinator, entry, pending)
 
     assert not entity.available
@@ -134,11 +134,15 @@ def test_missing_list_is_unavailable_but_cached_list_remains_available_offline(e
     coordinator.last_update_success = False
     assert entity.available
     assert entity.extra_state_attributes["connection_status"] == "offline"
+    pending.test_paused = True
+    assert entity.extra_state_attributes["connection_status"] == "paused"
 
 
 @pytest.mark.asyncio
 async def test_todo_edits_are_queued_and_ha_content_takes_priority(entity_module):
     class HeldEdits:
+        test_paused = False
+
         def __init__(self):
             self.operations = []
 
@@ -273,7 +277,7 @@ async def test_pending_delete_yields_when_item_is_purchased(entity_module):
     entry = SimpleNamespace(
         data={"list_id": "list-1", "user_id": "user-1"}, title="Groceries", entry_id="entry-1"
     )
-    pending = SimpleNamespace(operations=[], status=lambda operation: "held")
+    pending = SimpleNamespace(operations=[], status=lambda operation: "held", test_paused=False)
 
     async def enqueue(changes):
         for kind, item_id, values, baseline in changes:

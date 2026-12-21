@@ -5,7 +5,7 @@ import importlib.util
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 from aioanylist import AuthenticationError, TransportError
 import pytest
@@ -107,7 +107,10 @@ def setup_context(setup_module, monkeypatch):
         async_load=AsyncMock(),
         async_save_snapshot=AsyncMock(),
         async_discard=AsyncMock(),
+        async_set_test_pause=AsyncMock(),
         async_remove=AsyncMock(),
+        network_lock=asyncio.Lock(),
+        test_paused=False,
         snapshot=Mock(return_value=snapshot),
         set_sync_request=Mock(),
         close=Mock(),
@@ -207,18 +210,94 @@ async def test_discard_action_requires_admin_and_selected_entry(setup_module, se
     )
     setup_module.er.async_get = lambda hass: registry
     await setup_module.async_setup(test.hass, {})
-    handler = test.hass.services.async_register.call_args.args[2]
-    call = SimpleNamespace(
+    handlers = {
+        call.args[1]: call.args[2]
+        for call in test.hass.services.async_register.call_args_list
+    }
+    handler = handlers["discard_pending_edit"]
+    service_call = SimpleNamespace(
         context=SimpleNamespace(user_id="user-1"),
         data={"entity_id": "todo.test", "operation_id": "operation-1"},
     )
-    await handler(call)
+    await handler(service_call)
     test.pending.async_discard.assert_awaited_once_with("operation-1")
 
     test.hass.auth.async_get_user.return_value.is_admin = False
     with pytest.raises(setup_module.HomeAssistantError, match="administrator"):
-        await handler(call)
+        await handler(service_call)
+    with pytest.raises(setup_module.HomeAssistantError, match="administrator"):
+        await handlers["pause_test_sync"](service_call)
+    with pytest.raises(setup_module.HomeAssistantError, match="administrator"):
+        await handlers["resume_test_sync"](service_call)
     assert test.pending.async_discard.await_count == 1
+    test.pending.async_set_test_pause.assert_not_awaited()
+
+    test.hass.auth.async_get_user.return_value.is_admin = True
+    await handlers["pause_test_sync"](service_call)
+    await handlers["resume_test_sync"](service_call)
+    assert test.pending.async_set_test_pause.await_args_list == [
+        call(True), call(False)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_paused_restart_uses_cache_without_contacting_anylist(setup_module, setup_context):
+    test = setup_context
+    test.pending.test_paused = True
+    assert await setup_module.async_setup_entry(test.hass, test.entry)
+    coordinator, _, _ = test.hass.data["anylist_shopping"]["entry-1"]
+    assert coordinator.data is test.snapshot
+    assert not coordinator.last_update_success
+    test.client.load.assert_not_awaited()
+    setup_module.async_replay.assert_not_awaited()
+
+    test.pending.test_paused = False
+    test.client.load.side_effect = None
+    test.client.load.return_value = test.snapshot
+    assert await coordinator.update_method() is test.snapshot
+    test.client.load.assert_awaited_once()
+    setup_module.async_replay.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pause_waits_for_inflight_sync(setup_module, setup_context):
+    test = setup_context
+    assert await setup_module.async_setup_entry(test.hass, test.entry)
+    coordinator, _, _ = test.hass.data["anylist_shopping"]["entry-1"]
+    test.client.state.loaded_once = True
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def delayed_refresh():
+        started.set()
+        await finish.wait()
+        return test.snapshot
+
+    test.client.refresh.side_effect = delayed_refresh
+    test.hass.services = SimpleNamespace(async_register=Mock())
+    test.hass.auth = SimpleNamespace(
+        async_get_user=AsyncMock(return_value=SimpleNamespace(is_admin=True))
+    )
+    setup_module.er.async_get = lambda hass: SimpleNamespace(
+        async_get=Mock(
+            return_value=SimpleNamespace(platform="anylist_shopping", config_entry_id="entry-1")
+        )
+    )
+    await setup_module.async_setup(test.hass, {})
+    handlers = {
+        call.args[1]: call.args[2]
+        for call in test.hass.services.async_register.call_args_list
+    }
+    call = SimpleNamespace(context=SimpleNamespace(user_id="user-1"), data={"entity_id": "todo.test"})
+    sync_task = asyncio.create_task(coordinator.update_method())
+    await started.wait()
+    pause_task = asyncio.create_task(handlers["pause_test_sync"](call))
+    await asyncio.sleep(0)
+    test.pending.async_set_test_pause.assert_not_awaited()
+    finish.set()
+    await sync_task
+    await pause_task
+    test.pending.async_set_test_pause.assert_awaited_once_with(True)
 
 
 @pytest.mark.asyncio

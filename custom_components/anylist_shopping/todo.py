@@ -63,11 +63,14 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
     def _update_notification(self) -> None:
         operations = self._pending.operations
         offline = not self.coordinator.last_update_success
-        if not operations and not offline:
+        paused = self._pending.test_paused
+        if not operations and not offline and not paused:
             persistent_notification.async_dismiss(self.hass, self._notification_id)
             return
         parts = []
-        if offline:
+        if paused:
+            parts.append("AnyList synchronization is temporarily paused for testing.")
+        elif offline:
             parts.append("AnyList synchronization is unavailable; the shown list may be stale.")
         if operations:
             parts.append(
@@ -249,7 +252,10 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
                 | {"status": status, "expired": expired}
             )
         attributes = {
-            "connection_status": "online" if self.coordinator.last_update_success else "offline",
+            "connection_status": (
+                "paused" if self._pending.test_paused
+                else "online" if self.coordinator.last_update_success else "offline"
+            ),
             "pending_edit_count": len(pending_edits),
             "pending_edits": pending_edits,
         }

@@ -32,12 +32,12 @@ PLATFORMS = [Platform.TODO]
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Register the pending-edit discard action."""
+    """Register administrator actions."""
 
-    async def discard_pending_edit(call: ServiceCall) -> None:
+    async def selected_pending(call: ServiceCall) -> PendingEdits:
         user = await hass.auth.async_get_user(call.context.user_id) if call.context.user_id else None
         if user is None or not user.is_admin:
-            raise HomeAssistantError("Only an administrator can discard a pending edit")
+            raise HomeAssistantError("Only an administrator can manage AnyList edits")
         entity = er.async_get(hass).async_get(call.data["entity_id"])
         if entity is None or entity.platform != DOMAIN or not entity.config_entry_id:
             raise HomeAssistantError("Select an Anylist Shopping entity")
@@ -45,7 +45,21 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         if runtime is None:
             raise HomeAssistantError("The selected integration is not loaded")
         _, _, pending = runtime
+        return pending
+
+    async def discard_pending_edit(call: ServiceCall) -> None:
+        pending = await selected_pending(call)
         await pending.async_discard(call.data["operation_id"])
+
+    async def pause_test_sync(call: ServiceCall) -> None:
+        pending = await selected_pending(call)
+        async with pending.network_lock:
+            await pending.async_set_test_pause(True)
+
+    async def resume_test_sync(call: ServiceCall) -> None:
+        pending = await selected_pending(call)
+        async with pending.network_lock:
+            await pending.async_set_test_pause(False)
 
     hass.services.async_register(
         DOMAIN,
@@ -58,6 +72,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             }
         ),
     )
+    for action, handler in (
+        ("pause_test_sync", pause_test_sync),
+        ("resume_test_sync", resume_test_sync),
+    ):
+        hass.services.async_register(
+            DOMAIN, action, handler, schema=vol.Schema({vol.Required("entity_id"): cv.entity_id})
+        )
     return True
 
 
@@ -105,18 +126,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     async def update_data():
-        try:
-            if not client.state.loaded_once:
-                state = await client.load(load_tag_data=False, restore_pending=False)
-            else:
-                state = await client.refresh()
-            await async_replay(client, pending, report_sync)
-        except AuthenticationError as err:
-            raise ConfigEntryAuthFailed("AnyList authentication failed") from err
-        except (AnyListError, TimeoutError, HomeAssistantError) as err:
-            raise UpdateFailed("Unable to synchronize AnyList data") from err
-        await pending.async_save_snapshot(state)
-        return state
+        async with pending.network_lock:
+            if pending.test_paused:
+                raise UpdateFailed("AnyList synchronization is paused for testing")
+            try:
+                if not client.state.loaded_once:
+                    state = await client.load(load_tag_data=False, restore_pending=False)
+                else:
+                    state = await client.refresh()
+                await async_replay(client, pending, report_sync)
+            except AuthenticationError as err:
+                raise ConfigEntryAuthFailed("AnyList authentication failed") from err
+            except (AnyListError, TimeoutError, HomeAssistantError) as err:
+                raise UpdateFailed("Unable to synchronize AnyList data") from err
+            await pending.async_save_snapshot(state)
+            return state
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -147,6 +171,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     finally:
         if not setup_complete:
             hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+            pending.close()
             await client.close()
     return True
 

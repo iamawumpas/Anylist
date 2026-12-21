@@ -17,6 +17,7 @@ import voluptuous as vol
 from .const import DOMAIN
 
 MAX_AGE = 7 * 24 * 60 * 60
+TEST_PAUSE_DURATION = 10 * 60
 _ITEM_FIELDS = {
     vol.Required("summary"): str,
     vol.Required("description"): str,
@@ -83,11 +84,20 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
     return operations
 
 
+def _finite_timestamp(value: float) -> float:
+    if not isfinite(value):
+        raise vol.Invalid("Invalid test pause timestamp")
+    return value
+
+
 _STORAGE_SCHEMA = vol.Schema(
     {
         vol.Required("user_id"): str,
         vol.Required("list_id"): str,
         vol.Optional("sync_version", default=0): vol.In((0, 1)),
+        vol.Optional("test_pause_until", default=0.0): vol.All(
+            vol.Coerce(float), vol.Range(min=0), _finite_timestamp
+        ),
         vol.Required("snapshot"): vol.Any(
             None,
             {
@@ -111,15 +121,18 @@ class PendingEdits:
         self._store = Store(hass, 1, key, private=True, atomic_writes=True)
         self._verification_store = Store(hass, 1, key, private=True, atomic_writes=True)
         self._lock = asyncio.Lock()
+        self.network_lock = asyncio.Lock()
         self._data: dict[str, Any] = {
             "user_id": user_id,
             "list_id": list_id,
             "sync_version": 1,
+            "test_pause_until": 0.0,
             "snapshot": None,
             "operations": [],
         }
         self._listener = None
         self._expiry_handle: asyncio.TimerHandle | None = None
+        self._pause_handle: asyncio.TimerHandle | None = None
         self._write_uncertain = False
         self._sync_request = None
         self._inflight: set[str] = set()
@@ -211,6 +224,43 @@ class PendingEdits:
 
     def set_sync_request(self, callback) -> None:
         self._sync_request = callback
+        self._schedule_pause_expiry()
+
+    @property
+    def test_paused(self) -> bool:
+        return time() < self._data["test_pause_until"]
+
+    async def async_set_test_pause(self, paused: bool) -> None:
+        try:
+            async with self._lock:
+                data = deepcopy(self._data)
+                data["test_pause_until"] = time() + TEST_PAUSE_DURATION if paused else 0.0
+                await self._save(data)
+                self._data = data
+        finally:
+            self._schedule_pause_expiry()
+            self._changed()
+            if self._sync_request is not None:
+                self._sync_request()
+
+    def _schedule_pause_expiry(self) -> None:
+        if self._pause_handle is not None:
+            self._pause_handle.cancel()
+            self._pause_handle = None
+        remaining = self._data["test_pause_until"] - time()
+        if self._sync_request is not None and remaining > 0:
+            self._pause_handle = asyncio.get_running_loop().call_later(
+                remaining, self._test_pause_expired
+            )
+
+    def _test_pause_expired(self) -> None:
+        self._pause_handle = None
+        if self.test_paused:
+            self._schedule_pause_expiry()
+            return
+        self._changed()
+        if self._sync_request is not None:
+            self._sync_request()
 
     async def async_mark_attempted(self, operation_id: str) -> bool:
         async with self._lock:
@@ -340,6 +390,9 @@ class PendingEdits:
         if self._expiry_handle is not None:
             self._expiry_handle.cancel()
             self._expiry_handle = None
+        if self._pause_handle is not None:
+            self._pause_handle.cancel()
+            self._pause_handle = None
 
     def _changed(self) -> None:
         self._schedule_expiry()

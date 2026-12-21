@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 from aioanylist import TransportError
 from aioanylist.proto import ListItem, PB, PBListCategory, ShoppingList
@@ -216,6 +217,54 @@ async def test_cancelled_save_does_not_leave_memory_and_storage_out_of_sync(pend
 
 
 @pytest.mark.asyncio
+async def test_test_pause_survives_restart_expires_and_keeps_edits(pending_module, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(pending_module, "time", lambda: now[0])
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Milk", "description": "", "checked": False}, None)]
+    )
+    await pending.async_set_test_pause(True)
+    assert pending.test_paused
+    pending.close()
+
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    request = Mock()
+    restored.set_sync_request(request)
+    assert restored.test_paused
+    assert len(restored.operations) == 1
+    other = pending_module.PendingEdits(HASS, "entry-2", "user-1", "list-2")
+    await other.async_load()
+    assert not other.test_paused
+
+    restored._pause_handle.cancel()
+    now[0] = 699.999
+    assert restored.test_paused
+    now[0] = 700.0
+    restored._test_pause_expired()
+    assert not restored.test_paused
+    request.assert_called_once()
+    restored.close()
+
+
+@pytest.mark.asyncio
+async def test_early_resume_is_persisted_and_requests_sync(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    request = Mock()
+    pending.set_sync_request(request)
+    await pending.async_set_test_pause(True)
+    await pending.async_set_test_pause(False)
+    assert not pending.test_paused
+    assert pending._pause_handle is None
+    assert request.call_count == 2
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert not restored.test_paused
+    pending.close()
+
+
+@pytest.mark.asyncio
 async def test_expired_edits_remain_stored_and_can_be_discarded(pending_module, monkeypatch):
     monkeypatch.setattr(pending_module, "time", lambda: 100.0)
     pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
@@ -389,6 +438,27 @@ async def test_replay_create_and_dependent_update(replay_module, pending_module)
     await restored.async_load()
     assert restored.operations == []
     assert restored.snapshot().shopping_lists["list-1"].items[-1].name == "Bread"
+
+
+@pytest.mark.asyncio
+async def test_paused_edit_survives_restart_and_replays_after_resume(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_save_snapshot(client.state)
+    await pending.async_set_test_pause(True)
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None)]
+    )
+    pending.close()
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.test_paused
+    assert len(restored.operations) == 1
+    assert client.calls == []
+    await restored.async_set_test_pause(False)
+    assert await replay_module.async_replay(client, restored) == (1, 0)
+    assert client.server.shopping_lists["list-1"].items[-1].name == "Bread"
+    restored.close()
 
 
 @pytest.mark.asyncio

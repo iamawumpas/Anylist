@@ -64,6 +64,36 @@ Creating lists, item quantities and category changes
 are not supported by these to-do actions. Removing the integration entry deletes
 its cached list and held edits.
 
+## Temporary offline test mode
+
+An administrator can simulate an AnyList outage for one selected integration
+entry without disconnecting Home Assistant or changing its firewall. The pause
+lasts up to ten minutes, survives a restart and does not affect other entries.
+The entity's `connection_status` shows `paused`; queued edits remain local.
+The pause waits for any ongoing synchronization to finish before it starts.
+Other AnyList devices and integration entries can still change the same list.
+
+Use **Developer Tools > Actions** in YAML mode, replacing the entity ID:
+
+```yaml
+action: anylist_shopping.pause_test_sync
+data:
+  entity_id: todo.test
+```
+
+End the pause early with:
+
+```yaml
+action: anylist_shopping.resume_test_sync
+data:
+  entity_id: todo.test
+```
+
+On resume or expiry the integration refreshes and replays eligible queued edits.
+If Home Assistant restarts while paused, it starts from the cached list and
+resumes at the original deadline. This mode tests queueing and replay; it does
+not reproduce all real network failures. These actions are temporary.
+
 ## Proof-of-concept findings
 
 The temporary proof-of-concept actions have been removed. Earlier live tests

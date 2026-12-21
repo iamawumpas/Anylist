@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.2
+
+### Added
+
+- Add temporary administrator-only actions to pause and resume synchronization
+  for one shopping list without disconnecting Home Assistant. The pause survives
+  restarts and expires automatically after ten minutes.
+
+### Changed
+
+- After release 0.2.1, live checks confirmed adding, renaming and deleting an
+  item from Home Assistant and receiving a purchase marked in AnyList.
+- The new pause and replay behavior passed automated checks and a simulated
+  Home Assistant storage check; it has not yet been validated in a live
+  installation and does not reproduce every network failure.
+
 ## 0.2.1
 
 ### Added
