@@ -1,4 +1,4 @@
-"""Shopping list entity with locally held edits."""
+"""Shopping list entity with locally queued edits."""
 
 from uuid import uuid4
 
@@ -24,7 +24,7 @@ async def async_setup_entry(
 
 
 class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
-    """An AnyList shopping list whose edits are held locally."""
+    """An AnyList shopping list with locally queued edits."""
 
     _attr_supported_features = (
         TodoListEntityFeature.CREATE_TODO_ITEM
@@ -71,9 +71,10 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
             parts.append("AnyList synchronization is unavailable; the shown list may be stale.")
         if operations:
             parts.append(
-                f"{len(operations)} edit(s) are held locally and have not been sent to "
-                "AnyList. They will not be sent automatically."
+                f"{len(operations)} edit(s) are queued locally for AnyList."
             )
+            if any(self._pending.status(operation) == "uncertain" for operation in operations):
+                parts.append("Some edits have an uncertain result and will be checked on refresh.")
             if any(self._pending.status(operation) == "expired" for operation in operations):
                 parts.append("Some edits are older than seven days and remain available for review.")
             if self._project_items()[1]:
@@ -124,11 +125,6 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
 
     def _project_items(self):
         server = self._server_items()
-        shopping_list = self.coordinator.data.shopping_lists.get(self._list_id)
-        server_wire = {
-            str(item.identifier): item.SerializeToString(deterministic=True).hex()
-            for item in shopping_list.items
-        } if shopping_list is not None else {}
         operations = self._pending.operations
         conflicts = set()
         for operation in operations:
@@ -140,15 +136,8 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
                 conflicts.add(operation["item_id"])
                 continue
             if operation["kind"] == "delete":
-                if server_wire[operation["item_id"]] != baseline["wire"]:
+                if not baseline["checked"] and current["checked"]:
                     conflicts.add(operation["item_id"])
-                continue
-            if any(
-                current[field] != baseline[field]
-                and current[field] != operation["values"][field]
-                for field in operation["values"]
-            ):
-                conflicts.add(operation["item_id"])
         if server is None:
             return None, conflicts
         items = {item_id: dict(item) for item_id, item in server.items()}
@@ -176,7 +165,7 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
             "description": item.description or "",
             "checked": item.status == TodoItemStatus.COMPLETED,
         }
-        await self._pending.async_enqueue([("create", f"pending_{uuid4().hex}", values, None)])
+        await self._pending.async_enqueue([("create", uuid4().hex, values, None)])
 
     async def async_update_todo_item(self, item: TodoItem) -> None:
         items, conflicts = self._project_items()
@@ -207,7 +196,16 @@ class AnylistShoppingList(CoordinatorEntity, TodoListEntity):
             return
         server = self._server_items()
         baseline = server.get(item.uid) if server is not None else None
-        await self._pending.async_enqueue([("update", item.uid, values, baseline)])
+        if baseline is not None:
+            shopping_list = self.coordinator.data.shopping_lists[self._list_id]
+            source = next(
+                server_item for server_item in shopping_list.items
+                if str(server_item.identifier) == item.uid
+            )
+            baseline = {**baseline, "wire": source.SerializeToString(deterministic=True).hex()}
+        await self._pending.async_enqueue(
+            [("update", item.uid, {key: value}, baseline) for key, value in values.items()]
+        )
 
     async def async_delete_todo_items(self, uids: list[str]) -> None:
         items, conflicts = self._project_items()

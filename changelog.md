@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- Synchronize Home Assistant shopping-list edits with AnyList and retry queued
+  edits after reconnection for up to seven days.
+- Notify users when edits synchronize or a purchase takes priority over a
+  competing deletion.
+
+### Changed
+
+- Use best-effort conflict handling: Home Assistant content edits take priority,
+  while a newly purchased item is kept instead of being deleted. Simultaneous
+  writes may still overwrite changes; retries may produce duplicates.
+- Discard edits held under 0.2.0's no-send policy on upgrade rather than sending
+  them unexpectedly. The cached list remains available.
+- After release 0.2.0, a held test item survived a Home Assistant restart and
+  did not appear in AnyList. The new synchronization has passed automated
+  checks but has not yet been validated against the live AnyList service.
+
 ## 0.2.0
 
 ### Added

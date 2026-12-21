@@ -17,23 +17,28 @@ Its `shopping_items` and `categories` attributes contain the last retrieved
 AnyList data; they are excluded from recorder history but visible to users who
 can access the entity.
 
-## Held edits and offline use
+## Shopping edits and offline use
 
 Add, rename, check, uncheck, edit notes, and remove items using Home Assistant's
-to-do actions. These edits are **held locally and are not sent to AnyList**,
-even when connected. A persistent notification reports held edits and a
-synchronization outage. There is no automatic replay until a safe conditional
-write is established.
+to-do actions. Edits are queued locally and sent to AnyList when connected.
+If disconnected, the integration retries after reconnecting for up to seven
+days. Persistent notifications report synchronization, retained purchases,
+pending edits and connection outages.
 
-The displayed to-do list previews held edits. The `shopping_items` attribute
-shows the last retrieved AnyList state instead. `pending_edits` lists the edit
-IDs, intended values and statuses; it is excluded from recorder history but is
-visible to users who can access the entity. An edit whose target changed in
-AnyList is marked `conflict` and omitted from the preview. Conflicted edits
-remain available for review rather than being sent.
+The displayed to-do list previews queued edits. The `shopping_items` attribute
+shows the last retrieved AnyList state. `pending_edits` lists edit IDs, intended
+values and statuses; it is excluded from recorder history but visible to users
+who can access the entity. Uncertain writes are checked against the refreshed
+list before retrying. A timed-out request can still be applied later, so retries
+may cause duplicate items or overwrite a concurrent change.
+
+HA content edits take priority over competing AnyList content edits. When the
+shopper marks an item purchased while an HA deletion is pending, the purchase
+is kept and the deletion is discarded. These rules are best effort: simultaneous
+changes can race and overwrite each other, including purchase versus deletion.
 
 Edits older than seven days are marked `expired` and retained until discarded;
-they are never sent. An administrator can discard a held, conflicted or expired
+they are not automatically sent. An administrator can discard a queued or expired
 edit with:
 
 ```yaml
@@ -43,7 +48,11 @@ data:
   operation_id: "replace-with-id-from-pending_edits"
 ```
 
-For multiple held edits to the same item, discard the newest one first.
+For multiple queued edits to the same item, discard the newest one first. An
+edit cannot be discarded while its request is in flight.
+
+On upgrading from 0.2.0, edits held under the previous no-send policy are
+discarded rather than unexpectedly sent. The cached list is retained.
 
 Edits are stored in Home Assistant's private storage and survive restarts.
 The last successfully retrieved list and categories are also stored so the

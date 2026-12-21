@@ -137,7 +137,7 @@ def test_missing_list_is_unavailable_but_cached_list_remains_available_offline(e
 
 
 @pytest.mark.asyncio
-async def test_todo_edits_are_held_locally_and_conflicts_do_not_hide_server_state(entity_module):
+async def test_todo_edits_are_queued_and_ha_content_takes_priority(entity_module):
     class HeldEdits:
         def __init__(self):
             self.operations = []
@@ -188,12 +188,8 @@ async def test_todo_edits_are_held_locally_and_conflicts_do_not_hide_server_stat
     assert entity.extra_state_attributes["pending_edit_count"] == 4
 
     shopping_list.items[0].details = "Soy"
-    assert entity.todo_items[0].description == "Soy"
-    assert entity.extra_state_attributes["pending_edits"][0]["status"] == "conflict"
-    with pytest.raises(entity_module.HomeAssistantError, match="pending conflict"):
-        await entity.async_update_todo_item(
-            entity_module.TodoItem(uid="item-1", description="Almond")
-        )
+    assert entity.todo_items[0].description == "Oat"
+    assert entity.extra_state_attributes["pending_edits"][0]["status"] == "held"
 
 
 @pytest.mark.asyncio
@@ -267,7 +263,7 @@ async def test_full_todo_service_updates_only_changed_fields_and_can_clear_notes
 
 
 @pytest.mark.asyncio
-async def test_pending_delete_conflicts_when_any_item_metadata_changes(entity_module):
+async def test_pending_delete_yields_when_item_is_purchased(entity_module):
     shopping_list = ShoppingList(identifier="list-1", name="Groceries")
     shopping_list.items.append(ListItem(identifier="item-1", name="Milk"))
     state = SimpleNamespace(
@@ -298,6 +294,8 @@ async def test_pending_delete_conflicts_when_any_item_metadata_changes(entity_mo
     assert entity.todo_items == []
 
     shopping_list.items[0].quantityPb.rawQuantity = "2"
+    assert entity.todo_items == []
+    shopping_list.items[0].checked = True
     assert entity.todo_items[0].summary == "Milk"
     assert entity.extra_state_attributes["pending_edits"][0]["status"] == "conflict"
     assert "baseline" not in entity.extra_state_attributes["pending_edits"][0]

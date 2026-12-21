@@ -5,6 +5,7 @@ import logging
 
 from aioanylist import AnyListClient, AnyListError, AuthenticationError, AuthTokens
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -24,6 +25,7 @@ from .const import (
     DOMAIN,
 )
 from .pending import PendingEdits
+from .sync import async_replay
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.TODO]
@@ -89,16 +91,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         token_callback=save_tokens,
     )
 
+    def report_sync(synced: int, preserved: int) -> None:
+        parts = []
+        if synced:
+            parts.append(f"{synced} shopping edit(s) synchronized with AnyList.")
+        if preserved:
+            parts.append(
+                f"{preserved} deletion(s) were discarded because the shopper "
+                "marked the item purchased."
+            )
+        persistent_notification.async_create(
+            hass, " ".join(parts), "AnyList shopping", f"{DOMAIN}_{entry.entry_id}_sync"
+        )
+
     async def update_data():
         try:
             if not client.state.loaded_once:
                 state = await client.load(load_tag_data=False, restore_pending=False)
             else:
                 state = await client.refresh()
+            await async_replay(client, pending, report_sync)
         except AuthenticationError as err:
             raise ConfigEntryAuthFailed("AnyList authentication failed") from err
-        except (AnyListError, TimeoutError) as err:
-            raise UpdateFailed("Unable to refresh AnyList data") from err
+        except (AnyListError, TimeoutError, HomeAssistantError) as err:
+            raise UpdateFailed("Unable to synchronize AnyList data") from err
         await pending.async_save_snapshot(state)
         return state
 
@@ -109,6 +125,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         name=DOMAIN,
         update_method=update_data,
         update_interval=timedelta(seconds=60),
+    )
+    pending.set_sync_request(
+        lambda: hass.async_create_task(coordinator.async_request_refresh())
     )
     setup_complete = False
     try:

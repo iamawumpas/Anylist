@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 
-from aioanylist.proto import ListItem, PBListCategory, ShoppingList
+from aioanylist import TransportError
+from aioanylist.proto import ListItem, PB, PBListCategory, ShoppingList
 from aioanylist.state import AnyListState
 import pytest
 
@@ -291,3 +292,233 @@ async def test_invalid_stored_edit_is_reported_instead_of_discarded(pending_modu
     with pytest.raises(pending_module.HomeAssistantError, match="invalid"):
         await restored.async_load()
     assert saved["operations"][0]["values"]["unsupported"] == "value"
+
+
+@pytest.mark.asyncio
+async def test_upgrade_discards_legacy_edits_but_preserves_snapshot(pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_save_snapshot(make_state())
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Test", "description": "", "checked": False}, None)]
+    )
+    saved = pending._store.saved[pending._store.key]
+    del saved["sync_version"]
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.operations == []
+    assert restored.snapshot().shopping_lists["list-1"].items[0].name == "Milk"
+    assert saved is not pending._store.saved[pending._store.key]
+    assert pending._store.saved[pending._store.key]["sync_version"] == 1
+
+
+@pytest.fixture
+def replay_module(pending_module):
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components"
+        / "anylist_shopping"
+        / "sync.py"
+    )
+    spec = importlib.util.spec_from_file_location("pending_test.sync", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ReplayClient:
+    def __init__(self, state):
+        self.state = deepcopy(state)
+        self.server = deepcopy(state)
+        self.transport = self
+        self.lists = SimpleNamespace(
+            user_email=None, user_locale="en", on_classify_grocery_item=None
+        )
+        self.calls = []
+        self.fail_after_write = False
+        self.fail_before_write = False
+
+    async def refresh(self):
+        self.state.shopping_lists["list-1"].CopyFrom(self.server.shopping_lists["list-1"])
+        return self.state
+
+    async def post_proto(self, endpoint, *, fields, response_type):
+        if self.fail_before_write:
+            self.fail_before_write = False
+            raise TransportError("test offline")
+        operations = fields["operations"].operations
+        response = PB.PBEditOperationResponse()
+        for operation in operations:
+            handler = operation.metadata.handlerId
+            self.calls.append(handler)
+            items = self.server.shopping_lists["list-1"].items
+            item = next((x for x in items if x.identifier == operation.listItemId), None)
+            if handler == "add-shopping-list-item":
+                items.add().CopyFrom(operation.listItem)
+            elif handler == "remove-shopping-list-item":
+                del items[next(i for i, x in enumerate(items) if x.identifier == operation.listItemId)]
+            elif handler == "set-list-item-name":
+                item.name = operation.updatedValue
+            elif handler == "set-list-item-details":
+                item.details = operation.updatedValue
+            elif handler == "set-list-item-checked":
+                item.checked = operation.updatedValue == "y"
+            else:
+                raise AssertionError(handler)
+            response.processedOperations.append(operation.metadata.operationId)
+        if self.fail_after_write:
+            self.fail_after_write = False
+            raise TransportError("test timeout")
+        return response
+
+
+@pytest.mark.asyncio
+async def test_replay_create_and_dependent_update(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue(
+        [
+            ("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None),
+            ("update", "local-1", {"description": "Sliced"}, None),
+        ]
+    )
+    assert await replay_module.async_replay(client, pending) == (2, 0)
+    assert pending.operations == []
+    assert client.server.shopping_lists["list-1"].items[-1].details == "Sliced"
+    assert client.calls == ["add-shopping-list-item", "set-list-item-details"]
+    restored = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await restored.async_load()
+    assert restored.operations == []
+    assert restored.snapshot().shopping_lists["list-1"].items[-1].name == "Bread"
+
+
+@pytest.mark.asyncio
+async def test_replay_ha_note_preserves_app_purchase_and_purchase_beats_delete(
+    replay_module, pending_module
+):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    original = client.state.shopping_lists["list-1"].items[0]
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": False,
+        "wire": original.SerializeToString(deterministic=True).hex(),
+    }
+    await pending.async_enqueue(
+        [("update", "item-1", {"description": "Oat"}, baseline),
+         ("delete", "item-1", {}, baseline)]
+    )
+    server_item = client.server.shopping_lists["list-1"].items[0]
+    server_item.details = "Soy"
+    server_item.checked = True
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 1)
+    assert server_item.details == "Oat"
+    assert server_item.checked
+    assert pending.operations == []
+    assert client.calls == ["set-list-item-details"]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_create_is_reconciled_without_duplicate(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None)]
+    )
+    client.fail_after_write = True
+    with pytest.raises(TransportError):
+        await replay_module.async_replay(client, pending)
+    assert pending.status(pending.operations[0]) == "uncertain"
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    await pending.async_load()
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert client.calls == ["add-shopping-list-item"]
+    assert pending.operations == []
+
+
+@pytest.mark.asyncio
+async def test_offline_failure_retries_after_reconnect(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None)]
+    )
+    client.fail_before_write = True
+    with pytest.raises(TransportError):
+        await replay_module.async_replay(client, pending)
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert client.calls == ["add-shopping-list-item"]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_create_reconciles_name_without_unchecking_purchase(
+    replay_module, pending_module
+):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None)]
+    )
+    client.fail_after_write = True
+    with pytest.raises(TransportError):
+        await replay_module.async_replay(client, pending)
+    item = client.server.shopping_lists["list-1"].items[-1]
+    item.name = "Toast"
+    item.checked = True
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert item.name == "Bread"
+    assert item.checked
+    assert client.calls == ["add-shopping-list-item", "set-list-item-name"]
+
+
+@pytest.mark.asyncio
+async def test_replay_does_not_send_expired_edits(replay_module, pending_module, monkeypatch):
+    monkeypatch.setattr(pending_module, "time", lambda: 100.0)
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    await pending.async_enqueue(
+        [("create", "local-1", {"summary": "Bread", "description": "", "checked": False}, None)]
+    )
+    monkeypatch.setattr(pending_module, "time", lambda: 100.0 + pending_module.MAX_AGE)
+    assert await replay_module.async_replay(client, pending) == (0, 0)
+    assert pending.status(pending.operations[0]) == "expired"
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_delete_of_previously_purchased_item_is_sent(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    state = make_state()
+    item = state.shopping_lists["list-1"].items[0]
+    item.checked = True
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": True,
+        "wire": item.SerializeToString(deterministic=True).hex(),
+    }
+    client = ReplayClient(state)
+    await pending.async_enqueue([("delete", "item-1", {}, baseline)])
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    assert client.calls == ["remove-shopping-list-item"]
+    assert not client.server.shopping_lists["list-1"].items
+
+
+@pytest.mark.asyncio
+async def test_ha_update_restores_item_deleted_in_app(replay_module, pending_module):
+    pending = pending_module.PendingEdits(HASS, "entry-1", "user-1", "list-1")
+    client = ReplayClient(make_state())
+    item = client.state.shopping_lists["list-1"].items[0]
+    item.quantityPb.rawQuantity = "2"
+    baseline = {
+        "summary": "Milk", "description": "Whole", "checked": False,
+        "wire": item.SerializeToString(deterministic=True).hex(),
+    }
+    await pending.async_enqueue([("update", "item-1", {"summary": "Oat milk"}, baseline)])
+    del client.server.shopping_lists["list-1"].items[0]
+    await client.refresh()
+    assert await replay_module.async_replay(client, pending) == (1, 0)
+    restored = client.server.shopping_lists["list-1"].items[0]
+    assert restored.identifier == "item-1"
+    assert restored.name == "Oat milk"
+    assert restored.quantityPb.rawQuantity == "2"

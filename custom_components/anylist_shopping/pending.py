@@ -1,4 +1,4 @@
-"""Persistent, non-sending queue for shopping-list edit intentions."""
+"""Persistent queue for shopping-list edit intentions."""
 
 import asyncio
 from copy import deepcopy
@@ -60,6 +60,7 @@ _OPERATION_SCHEMA = vol.Schema(
             vol.Required("values"): dict,
             vol.Required("baseline"): vol.Any(None, _ITEM_FIELDS),
             vol.Required("created_at"): vol.All(vol.Coerce(float), vol.Range(min=0)),
+            vol.Optional("attempted", default=False): bool,
         },
         _validate_operation,
     )
@@ -86,6 +87,7 @@ _STORAGE_SCHEMA = vol.Schema(
     {
         vol.Required("user_id"): str,
         vol.Required("list_id"): str,
+        vol.Optional("sync_version", default=0): vol.In((0, 1)),
         vol.Required("snapshot"): vol.Any(
             None,
             {
@@ -112,12 +114,15 @@ class PendingEdits:
         self._data: dict[str, Any] = {
             "user_id": user_id,
             "list_id": list_id,
+            "sync_version": 1,
             "snapshot": None,
             "operations": [],
         }
         self._listener = None
         self._expiry_handle: asyncio.TimerHandle | None = None
         self._write_uncertain = False
+        self._sync_request = None
+        self._inflight: set[str] = set()
 
     async def async_load(self) -> None:
         raw = await self._store.async_load()
@@ -128,6 +133,10 @@ class PendingEdits:
                 raise HomeAssistantError("Stored AnyList edits are invalid") from err
             if data["user_id"] != self.user_id or data["list_id"] != self.list_id:
                 raise HomeAssistantError("Stored AnyList edits belong to a different list")
+            if data["sync_version"] == 0:
+                data["operations"] = []
+                data["sync_version"] = 1
+                await self._save(data)
             self._data = data
 
     def snapshot(self) -> AnyListState | None:
@@ -146,6 +155,14 @@ class PendingEdits:
         return state
 
     async def async_save_snapshot(self, state: AnyListState) -> None:
+        snapshot = self._snapshot_data(state)
+        async with self._lock:
+            data = deepcopy(self._data)
+            data["snapshot"] = snapshot
+            await self._save(data)
+            self._data = data
+
+    def _snapshot_data(self, state: AnyListState) -> dict[str, Any] | None:
         shopping_list = state.shopping_lists.get(self.list_id)
         snapshot = None
         if shopping_list is not None:
@@ -156,11 +173,7 @@ class PendingEdits:
                     for category in state.list_categories.get(self.list_id, {}).values()
                 ],
             }
-        async with self._lock:
-            data = deepcopy(self._data)
-            data["snapshot"] = snapshot
-            await self._save(data)
-            self._data = data
+        return snapshot
 
     @property
     def operations(self) -> list[dict[str, Any]]:
@@ -172,18 +185,84 @@ class PendingEdits:
         async with self._lock:
             data = deepcopy(self._data)
             for kind, item_id, values, baseline in changes:
-                operation = _OPERATION_SCHEMA(
-                    {
-                        "id": uuid4().hex,
-                        "kind": kind,
-                        "item_id": item_id,
-                        "values": values,
-                        "baseline": baseline,
-                        "created_at": time(),
-                    }
+                value_sets = (
+                    [{key: value} for key, value in values.items()]
+                    if kind == "update" and values
+                    else [values]
                 )
-                data["operations"].append(operation)
+                for item_values in value_sets:
+                    operation = _OPERATION_SCHEMA(
+                        {
+                            "id": uuid4().hex,
+                            "kind": kind,
+                            "item_id": item_id,
+                            "values": item_values,
+                            "baseline": baseline,
+                            "created_at": time(),
+                        }
+                    )
+                    data["operations"].append(operation)
             _validate_operations(data["operations"])
+            await self._save(data)
+            self._data = data
+        self._changed()
+        if self._sync_request is not None:
+            self._sync_request()
+
+    def set_sync_request(self, callback) -> None:
+        self._sync_request = callback
+
+    async def async_mark_attempted(self, operation_id: str) -> bool:
+        async with self._lock:
+            data = deepcopy(self._data)
+            operation = next(
+                (op for op in data["operations"] if op["id"] == operation_id), None
+            )
+            if operation is None:
+                return False
+            operation["attempted"] = True
+            await self._save(data)
+            self._data = data
+            self._inflight.add(operation_id)
+        self._changed()
+        return True
+
+    def finish_attempt(self, operation_id: str) -> None:
+        self._inflight.discard(operation_id)
+
+    async def async_complete(self, operation_id: str, state: AnyListState) -> None:
+        async with self._lock:
+            data = deepcopy(self._data)
+            operations = data["operations"]
+            operation = next((op for op in operations if op["id"] == operation_id), None)
+            if operation is None:
+                raise HomeAssistantError("Pending edit changed while syncing")
+            if operation["kind"] == "create":
+                shopping_list = state.shopping_lists.get(self.list_id)
+                item = next(
+                    (item for item in shopping_list.items
+                     if str(item.identifier) == operation["item_id"]),
+                    None,
+                ) if shopping_list is not None else None
+                if item is None:
+                    raise HomeAssistantError("Created item is not present in the refreshed list")
+                baseline = {
+                    "summary": str(item.name),
+                    "description": str(item.details),
+                    "checked": bool(item.checked),
+                    "wire": item.SerializeToString(deterministic=True).hex(),
+                }
+                for later in operations[operations.index(operation) + 1:]:
+                    if later["item_id"] == operation["item_id"] and later["baseline"] is None:
+                        later["baseline"] = deepcopy(baseline)
+            elif operation["kind"] == "update" and "checked" in operation["values"]:
+                for later in operations[operations.index(operation) + 1:]:
+                    if (later["item_id"] == operation["item_id"]
+                            and later["baseline"] is not None):
+                        later["baseline"]["checked"] = operation["values"]["checked"]
+            operations.remove(operation)
+            _validate_operations(operations)
+            data["snapshot"] = self._snapshot_data(state)
             await self._save(data)
             self._data = data
         self._changed()
@@ -198,6 +277,8 @@ class PendingEdits:
             )
             if index is None:
                 raise HomeAssistantError("Pending edit not found")
+            if operation_id in self._inflight:
+                raise HomeAssistantError("This edit is currently syncing")
             if any(
                 operation["item_id"] == operations[index]["item_id"]
                 for operation in operations[index + 1 :]
@@ -245,7 +326,9 @@ class PendingEdits:
             raise HomeAssistantError("Unable to verify that AnyList data was saved")
 
     def status(self, operation: dict[str, Any]) -> str:
-        return "expired" if time() >= operation["created_at"] + MAX_AGE else "held"
+        if time() >= operation["created_at"] + MAX_AGE:
+            return "expired"
+        return "uncertain" if operation.get("attempted") else "held"
 
     def set_listener(self, listener) -> None:
         self._listener = listener
@@ -253,6 +336,7 @@ class PendingEdits:
 
     def close(self) -> None:
         self._listener = None
+        self._sync_request = None
         if self._expiry_handle is not None:
             self._expiry_handle.cancel()
             self._expiry_handle = None

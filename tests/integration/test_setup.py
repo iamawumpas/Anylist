@@ -1,5 +1,6 @@
 """Tests for queue-aware integration setup."""
 
+import asyncio
 import importlib.util
 from pathlib import Path
 import sys
@@ -15,6 +16,8 @@ def setup_module(monkeypatch):
     modules = {}
     for name in (
         "homeassistant",
+        "homeassistant.components",
+        "homeassistant.components.persistent_notification",
         "homeassistant.config_entries",
         "homeassistant.const",
         "homeassistant.core",
@@ -26,6 +29,7 @@ def setup_module(monkeypatch):
         "homeassistant.helpers.update_coordinator",
         "setup_test.const",
         "setup_test.pending",
+        "setup_test.sync",
     ):
         modules[name] = ModuleType(name)
         monkeypatch.setitem(sys.modules, name, modules[name])
@@ -44,6 +48,7 @@ def setup_module(monkeypatch):
             self.update_method = update_method
             self.last_update_success = True
             self.data = None
+            self.async_request_refresh = AsyncMock()
 
         async def async_config_entry_first_refresh(self):
             try:
@@ -79,6 +84,7 @@ def setup_module(monkeypatch):
     }.items():
         setattr(const, name, value)
     modules["setup_test.pending"].PendingEdits = Mock()
+    modules["setup_test.sync"].async_replay = AsyncMock(return_value=(0, 0))
     path = (
         Path(__file__).resolve().parents[2]
         / "custom_components"
@@ -103,6 +109,7 @@ def setup_context(setup_module, monkeypatch):
         async_discard=AsyncMock(),
         async_remove=AsyncMock(),
         snapshot=Mock(return_value=snapshot),
+        set_sync_request=Mock(),
         close=Mock(),
     )
     client = SimpleNamespace(
@@ -126,6 +133,7 @@ def setup_context(setup_module, monkeypatch):
     )
     hass = SimpleNamespace(
         data={},
+        async_create_task=asyncio.create_task,
         config_entries=SimpleNamespace(
             async_forward_entry_setups=AsyncMock(),
             async_unload_platforms=AsyncMock(return_value=True),
@@ -150,8 +158,12 @@ async def test_offline_start_uses_snapshot_and_retries_full_load(setup_module, s
     test.client.load.side_effect = None
     test.client.load.return_value = online_state
     assert await coordinator.update_method() is online_state
+    setup_module.async_replay.assert_awaited_once()
     test.pending.async_save_snapshot.assert_awaited_once_with(online_state)
     test.client.refresh.assert_not_awaited()
+    request_sync = test.pending.set_sync_request.call_args.args[0]
+    await request_sync()
+    coordinator.async_request_refresh.assert_awaited_once()
 
     assert await setup_module.async_unload_entry(test.hass, test.entry)
     test.pending.close.assert_called_once()
